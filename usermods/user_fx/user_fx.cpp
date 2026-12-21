@@ -1703,6 +1703,223 @@ static void mode_infinity4d(void) {
 }
 static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "Infinity 4D Energy 2.0@Rotation,Beat sensitivity,Ghost,Morph time,Vocal color;;!;2v;sx=87,ix=170,c1=200,c2=90,c3=24,pal=11";
 
+// Infinity 4D | four new 2D modes. Each segment has its own audio and mix state.
+// Sliders: motion, onset sensitivity, bass response, colour response, beats per change.
+// Auto mix starts with the selected pattern. At Beat=0, automatic changes stop.
+namespace Infinity30 {
+struct Env {
+  uint32_t last, lastHit;
+  float time, travel, bass, mid, treble, floorLevel, previous, hit, turn, fade;
+  uint8_t active, origin, count;
+  bool peak, armed;
+  uint8_t inputKind;
+};
+static inline float sat(float x) { return x < 0.f ? 0.f : (x>1.f ? 1.f : x); }
+static inline float smooth(float x) { x=sat(x); return x*x*(3.f-2.f*x); }
+static inline float ridge(float x, float width) {
+  float a=x/width;
+  float v=sat(1.f-a*a);
+  return v*v;
+}
+static inline float track(float current,float target,float dt,float attack,float release) {
+  float rate=target>current?attack:release;
+  return current + (target-current)*sat(dt*rate);
+}
+struct Ink {
+  float r,g,b;
+  Ink operator*(float f) const { return {r*f,g*f,b*f}; }
+  Ink operator+(const Ink &k) const {return {r+k.r,g+k.g,b+k.b};}
+};
+static inline Ink mixInk(Ink a,Ink b,float t) {return a*(1.f-t)+b*t;}
+static inline uint32_t pixel(Ink v) {
+  return (uint32_t(sat(v.r)*255.f+.5f)<<16) | (uint32_t(sat(v.g)*255.f+.5f)<<8) | uint32_t(sat(v.b)*255.f+.5f);
+}
+struct Frame {
+  float ca,sa,open,beat,colour,glint,phase,flow,breath,beamX,beamY;
+};
+static Frame makeFrame(uint8_t fx,const Env& s,float bassGain,float colourGain) {
+  float b=sat(s.bass*1.65f*bassGain), k=s.hit;
+  float a=s.time*(fx==1?0.34f:(fx==2?-.18f:.23f)) + s.turn*(fx==1?.34f:(fx==2?-.14f:.20f));
+  float wave=s.time*1.2f+s.travel;
+  return {cosf(a),sinf(a),b,k,sat(s.mid*colourGain*1.8f),sat(2.5f*s.treble),
+          wave,s.time,sinf(s.time*1.7f),cosf(wave),sinf(wave)};
+}
+// Distance to an eight-pointed star, folded into a 45-degree wedge.
+static inline float star(float x,float y,float depth) {
+  x=fabsf(x); y=fabsf(y);
+  float u=fmaxf(x,y),v=fminf(x,y);
+  return fmaxf(u-depth*v, .70710678f*((u+v)-depth*(u-v)));
+}
+static inline Ink mandala(float x,float y,float r,const Frame &p) {
+  float u=x*p.ca+y*p.sa, v=y*p.ca-x*p.sa;
+  float d=star(u,v,.44f+.075f*p.breath);
+  float rim=8.37f+1.08f*p.open+.45f*p.beat+.35f*p.breath;
+  float inner=star(.92388f*u-.38268f*v,.38268f*u+.92388f*v,.48f);
+  float t=sat(.10f+p.colour*(.55f+.45f*sinf(.68f*r-p.phase*2.f)));
+  Ink teal=mixInk({.02f,.86f,1.f},{.41f,.08f,1.f},t);
+  Ink pink=mixInk({.96f,.03f,.52f},{1.f,.40f,.10f},t);
+  Ink c=teal*(ridge(d-rim,1.48f)+.13f*ridge(d-rim,2.7f));
+  c=c+pink*(.92f*ridge(inner-(4.8f+.9f*p.open),1.48f)+.10f*ridge(d-rim+2.55f,1.8f));
+  c=c+Ink{.40f,.23f,1.f}*(ridge(r-2.0f-.45f*p.open,1.34f)+.34f*ridge(d-rim-2.5f,1.1f));
+  return c+Ink{.72f,.96f,1.f}*(ridge(d-rim,.94f)*smooth((r-rim-1.f)*.55f)*(.38f+.62f*p.glint));
+}
+static inline Ink rings(float x,float y,const Frame &p) {
+  float u=x*p.ca+y*p.sa,v=y*p.ca-x*p.sa;
+  float offset=4.7f+.55f*p.open+.45f*p.breath;
+  float radius=7.1f+.48f*p.open+.47f*p.beat;
+  float l=sqrtf((u+offset)*(u+offset)+v*v)-radius;
+  float h=sqrtf((u-offset)*(u-offset)+v*v)-radius;
+  float k=p.beamX,j=p.beamY;
+  float beamL=sat(((u+offset)*k+v*j)/radius);
+  float beamR=sat(((offset-u)*k+v*j)/radius);
+  Ink ice=mixInk({0.f,.44f,1.f},{.05f,1.f,.74f},sat(.5f+.42f*v/radius+.45f*p.colour));
+  Ink sun=mixInk({1.f,.09f,.12f},{1.f,.76f,.04f},sat(.5f-.46f*v/radius+.43f*p.colour));
+  float g=.16f+.28f*p.open;
+  Ink lc=ice*(ridge(l,2.20f)+g*ridge(l+2.95f+.9f*p.open,1.18f));
+  Ink rc=sun*(ridge(h,2.20f)+g*ridge(h+2.95f+.9f*p.open,1.18f));
+  Ink white={.85f,.96f,1.f};
+  lc=lc+white*(ridge(l,.96f)*beamL*beamL*(.53f+.47f*p.glint));
+  rc=rc+white*(ridge(h,.96f)*beamR*beamR*(.53f+.47f*p.glint));
+  if(v<0) rc=rc*smooth((fabsf(l)-1.5f)*.71f);
+  else lc=lc*smooth((fabsf(h)-1.5f)*.71f);
+  return lc+rc;
+}
+// Six pointed petals with a second, staggered corolla.
+static inline float petal(float along,float across,float tip,float width) {
+  float q=(along-1.0f)/(tip-1.0f);
+  float halfWidth=4.f*q*(1.f-q)*width;
+  float d=halfWidth-across;
+  return smooth((d+1.15f)*.80f)*(.13f+.87f*ridge(d-.35f,1.44f));
+}
+static inline Ink lotus(float x,float y,float r,const Frame &p) {
+  float u=fabsf(x*p.ca+y*p.sa),v=fabsf(y*p.ca-x*p.sa);
+  float l=fmaxf(u,.5f*u+.8660254f*v);
+  float m=fmaxf(v,.5f*v+.8660254f*u);
+  float width=2.0f+.62f*p.open+.27f*p.breath;
+  float len=11.6f+1.95f*p.open+.67f*p.beat+.45f*p.breath;
+  float pet=petal(l,fminf(v,fabsf(.8660254f*u-.5f*v)),len,width);
+  float bud=petal(m,fminf(u,fabsf(.8660254f*v-.5f*u)),len*.65f,1.36f+.22f*p.open);
+  float t=sat((r-5.0f)*.12f+.25f*p.colour*sinf(.7f*r-p.phase*2.f));
+  Ink outer=mixInk({.92f,.014f,.28f},{.40f,.04f,1.f},t);
+  Ink inner=mixInk({1.f,.67f,.06f},{1.f,.054f,.30f},sat(r*.108f-.10f+.28f*p.colour));
+  Ink c=outer*(pet*(1.f-bud))+inner*bud*smooth((r-1.6f)*.48f);
+  c=c+Ink{1.f,.78f,.24f}*ridge(r,2.45f+.32f*p.beat);
+  c=c+Ink{.85f,.45f,.86f}*(pet*smooth((r-len+3.0f)*.45f)*(.25f+p.glint));
+  return c;
+}
+static inline Ink plasma(float x,float y,float r,const Frame &p) {
+  float u=fabsf(x),v=fabsf(y);
+  float t=p.flow+p.colour*.64f;
+  float a=sinf(.39f*u+.94f*t+1.36f*cosf(v*.34f-.69f*t));
+  float b=cosf(.41f*v-.75f*t+1.48f*sinf(u*.32f+.87f*t));
+  float f=.50f*a+.44f*b+.37f*sinf(.60f*r-p.phase-1.0f*p.open);
+  float d=f-.14f*p.beat;
+  float mask=1.f-smooth((r-13.2f)*.15f);
+  Ink leaf=mixInk({.02f,.89f,.45f},{.56f,.99f,.02f},sat(.39f+.55f*a+.40f*p.colour));
+  Ink blue=mixInk({.26f,.04f,.93f},{.03f,.55f,1.f},sat(.45f+.54f*b+.25f*p.colour));
+  Ink c=leaf*(.84f*ridge(d-.44f,.42f)+.18f*ridge(d-.44f,.84f))+
+        blue*(.82f*ridge(d+.50f,.46f)+.19f*ridge(d+.50f,.82f));
+  return (c+Ink{.68f,.95f,.89f}*(ridge(d-.38f,.135f)*(.3f+.36f*p.glint)))*mask;
+}
+static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p) {
+  switch(id) {
+    case 0: return mandala(x,y,r,p);
+    case 1: return rings(x,y,p);
+    case 2: return lotus(x,y,r,p);
+    default: return plasma(x,y,r,p);
+  }
+}
+static void render(uint8_t startMode) {
+  if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
+  if (!SEGENV.allocateData(sizeof(Env))) FX_FALLBACK_STATIC;
+  Env& s=*reinterpret_cast<Env*>(SEGENV.data);
+  const uint32_t now=strip.now;
+  if(SEGENV.call==0) {
+    s=Env{}; s.last=now-24u; s.lastHit=now-500u; s.armed=true;
+    s.active=s.origin=startMode; s.fade=1.f;
+  }
+  float dt=fminf(.10f,float(uint32_t(now-s.last))*.001f); s.last=now;
+  float lo=0.f, md=0.f, hi=0.f; bool peak=false;
+  uint8_t sourceKind=0;
+  um_data_t *ar=nullptr;
+  if(UsermodManager::getUMData(&ar,USERMOD_ID_AUDIOREACTIVE) && ar && ar->u_data) {
+    if(ar->u_data[2]) {
+      sourceKind=2;
+      const uint8_t *bins=reinterpret_cast<const uint8_t*>(ar->u_data[2]);
+      lo=(bins[0]+bins[1]+bins[2])/765.f;
+      md=(bins[4]+bins[5]+bins[6]+bins[7]+bins[8]+bins[9])/1530.f;
+      hi=(bins[11]+bins[12]+bins[13]+bins[14]+bins[15])/1275.f;
+    } else if(ar->u_data[0]) {
+      sourceKind=1;
+      lo=sat(*reinterpret_cast<const float*>(ar->u_data[0])/255.f);
+    }
+    if(ar->u_data[3]) peak=*reinterpret_cast<const uint8_t*>(ar->u_data[3])!=0;
+  }
+  const float sens=SEGMENT.intensity/255.f;
+  const float gate=.135f-.106f*sens;
+  float threshold=gate+s.floorLevel*(1.60f-.53f*sens);
+  if(lo<threshold*.84f) s.armed=true;
+  const bool onset=(s.armed && lo>threshold) || (lo-s.previous>gate+.055f && lo>s.floorLevel+.05f) || (peak && !s.peak && lo>gate);
+  s.previous=lo; s.peak=peak;
+  s.floorLevel=track(s.floorLevel,lo,dt,2.5f,2.5f);
+  s.bass=track(s.bass,lo,dt,27.f,6.6f);
+  s.mid=track(s.mid,md,dt,10.f,5.f);
+  s.treble=track(s.treble,hi,dt,19.f,7.f);
+  s.hit=track(s.hit,0.f,dt,8.f,7.f);
+  s.fade=sat(s.fade+dt*4.25f);
+  if(!SEGMENT.check1) {s.count=0; s.active=s.origin=startMode; s.fade=1.f;}
+  // Reconnecting FFT or switching from the amplitude fallback is not a kick.
+  bool continuing=sourceKind!=0 && (s.inputKind==sourceKind || SEGENV.call==0);
+  s.inputKind=sourceKind;
+  if(continuing && SEGMENT.intensity && onset && uint32_t(now-s.lastHit)>=260u) {
+    s.lastHit=now; s.hit=1.f; s.armed=false;
+    const int interval=SEGMENT.custom3 ? int(SEGMENT.custom3) : 1;
+    if(SEGMENT.check1 && ++s.count>=interval) {
+      s.count=0; s.origin=s.active; s.active=(s.active+1u)&3u; s.fade=0.f;
+    }
+  }
+  s.time+=dt*(.20f+SEGMENT.speed*.009f);
+  s.turn+=dt*s.hit*6.2f;
+  const float colourGain=SEGMENT.custom2/170.f;
+  s.travel+=dt*s.mid*colourGain*4.3f;
+  if(s.time>=628.31853f) s.time-=628.31853f;
+  if(s.turn>=314.15926f) s.turn-=314.15926f;
+  if(s.travel>=6.2831853f) s.travel-=6.2831853f;
+  float bassGain=SEGMENT.custom1/175.f;
+  const Frame front=makeFrame(s.active,s,bassGain,colourGain);
+  const Frame back=makeFrame(s.origin,s,bassGain,colourGain);
+  const float f=smooth(s.fade);
+  int w=SEG_W,h=SEG_H;
+  float unit=30.f/float(w<h?w:h);
+  // Only the two interlocking rings have asymmetric colours.
+  bool mirror=(s.active!=1 && (f>=1.f || s.origin!=1));
+  for(int iy=0;iy<(mirror?(h+1)/2:h);++iy) {
+    int end=(mirror && iy==h-1-iy)?(w+1)/2:w;
+    float y=(iy-(h-1)*.5f)*unit;
+    for(int ix=0;ix<end;++ix) {
+      float x=(ix-(w-1)*.5f)*unit;
+      float r=sqrtf(x*x+y*y);
+      Ink ink=sampleMode(s.active,x,y,r,front);
+      if(f<1.f) ink=mixInk(sampleMode(s.origin,x,y,r,back),ink,f);
+      uint32_t rgb=pixel(ink);
+      SEGMENT.setPixelColorXY(ix,iy,rgb);
+      if(mirror) SEGMENT.setPixelColorXY(w-1-ix,h-1-iy,rgb);
+    }
+  }
+}
+} // namespace Infinity30
+static void mode_i30_mandala() { Infinity30::render(0); }
+static void mode_i30_rings()   { Infinity30::render(1); }
+static void mode_i30_lotus()   { Infinity30::render(2); }
+static void mode_i30_plasma()  { Infinity30::render(3); }
+#define I30_CONTROLS "@Speed,Beat,Bass,Color,Beats per change,Auto mix;;;2f;sx=98,ix=170,c1=185,c2=170,c3=4,o1=0"
+static const char i30_mandala_name[] PROGMEM = "Neon Mandala" I30_CONTROLS;
+static const char i30_rings_name[]   PROGMEM = "Infinity Rings" I30_CONTROLS;
+static const char i30_lotus_name[]   PROGMEM = "Digital Lotus" I30_CONTROLS;
+static const char i30_plasma_name[]  PROGMEM = "Plasma Symmetry" I30_CONTROLS;
+#undef I30_CONTROLS
+
+
 /////////////////////
 //  UserMod Class  //
 /////////////////////
@@ -1727,6 +1944,10 @@ class UserFxUsermod : public Usermod {
     // use id=255 for all custom user FX (the final id is assigned when adding the effect)
 
     strip.addEffect(255, &mode_infinity4d, _data_FX_MODE_INFINITY4D);
+    strip.addEffect(255, &mode_i30_mandala, i30_mandala_name);
+    strip.addEffect(255, &mode_i30_rings, i30_rings_name);
+    strip.addEffect(255, &mode_i30_lotus, i30_lotus_name);
+    strip.addEffect(255, &mode_i30_plasma, i30_plasma_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
