@@ -1615,66 +1615,93 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// INFINITY 4D Energy - audio reactive morphing wireframe
+// INFINITY 4D Energy 2.0 - Morph & Ghost
 static void mode_infinity4d(void) {
   if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
-  struct State { float phase, audio; uint32_t last; };
+  struct State { float phase, bass, avg, mid, high, morph, from[8], to[8]; uint32_t last, beat; uint8_t shape; bool peak; };
   if (!SEGENV.allocateData(sizeof(State))) FX_FALLBACK_STATIC;
   auto *s = reinterpret_cast<State*>(SEGENV.data);
-  if (SEGENV.call == 0) { s->phase=0; s->audio=0; s->last=strip.now; SEGMENT.fill(BLACK); }
-  float dt = min(uint32_t(strip.now-s->last), uint32_t(80))*0.001f;
-  s->last=strip.now;
-  um_data_t *audio=nullptr;
-  float bass=0, mid=0, high=0;
-  if (UsermodManager::getUMData(&audio, USERMOD_ID_AUDIOREACTIVE) && audio && audio->u_data[0]) {
-    bass=constrain(*(float*)audio->u_data[0]/255.0f,0.0f,1.0f);
-    if (audio->u_data[2]) {
-      const uint8_t *fft=(const uint8_t*)audio->u_data[2];
-      bass=(fft[0]+fft[1]+fft[2])/765.0f;
-      mid=(fft[5]+fft[6]+fft[7])/765.0f;
-      high=(fft[12]+fft[13]+fft[14])/765.0f;
-    }
+  static const float shapes[4][8] = {
+    {1,1,1,1,1,1,1,1},
+    {1.15f,.12f,.12f,1.15f,.12f,1.15f,1.15f,.12f},
+    {.25f,1.15f,1.15f,.25f,1.15f,.25f,.25f,1.15f},
+    {.55f,1.2f,.55f,1.2f,1.2f,.55f,1.2f,.55f}
+  };
+  uint32_t now=strip.now;
+  if (SEGENV.call==0) {
+    memset(s,0,sizeof(State)); s->last=now; s->beat=now-1000; s->morph=1;
+    for(int i=0;i<8;i++) s->from[i]=s->to[i]=1;
   }
-  bass*=SEGMENT.intensity/255.0f;
-  s->audio+=(bass-s->audio)*0.18f;
-  s->phase+=dt*(0.15f+SEGMENT.speed/100.0f+mid*0.3f);
+  float dt=min(uint32_t(now-s->last),uint32_t(80))*.001f; s->last=now;
+  um_data_t *audio=nullptr;
+  float bass=0,mid=0,high=0; bool peak=false;
+  if(UsermodManager::getUMData(&audio,USERMOD_ID_AUDIOREACTIVE) && audio) {
+    if(audio->u_data[0]) bass=constrain(*(float*)audio->u_data[0]/255.0f,0.0f,1.0f);
+    if(audio->u_data[2]) {
+      const uint8_t *f=(const uint8_t*)audio->u_data[2];
+      bass=(f[0]+f[1]+f[2])/765.0f;
+      mid=(f[4]+f[5]+f[6]+f[7]+f[8]+f[9])/1530.0f;
+      high=(f[12]+f[13]+f[14]+f[15])/1020.0f;
+    }
+    if(audio->u_data[3]) peak=*(uint8_t*)audio->u_data[3]!=0;
+  }
+  float sensitivity=SEGMENT.intensity/255.0f;
+  bool onset=bass>0.045f+(1-sensitivity)*.10f && bass>s->avg*(1.65f-.5f*sensitivity)+.035f;
+  s->avg+=(bass-s->avg)*min(1.0f,dt*2.5f);
+  s->bass+=(bass-s->bass)*min(1.0f,dt*(bass>s->bass?30.0f:5.0f));
+  s->mid+=(mid-s->mid)*min(1.0f,dt*7.0f);
+  s->high+=(high-s->high)*min(1.0f,dt*8.0f);
+  float duration=.22f+SEGMENT.custom2*.0025f;
+  s->morph=min(1.0f,s->morph+dt/duration);
+  float blend=s->morph*s->morph*(3-2*s->morph);
+  if(SEGMENT.intensity && now-s->beat>=max(uint32_t(350),uint32_t(duration*1000)) && (onset || (peak&&!s->peak&&bass>.04f))) {
+    s->shape=(s->shape+1)%4;
+    for(int i=0;i<8;i++) { s->from[i]+= (s->to[i]-s->from[i])*blend; s->to[i]=shapes[s->shape][i]; }
+    s->morph=0; blend=0; s->beat=now;
+  }
+  s->peak=peak;
+  s->phase+=dt*(.15f+SEGMENT.speed/100.0f);
   if(s->phase>6283.1853f) s->phase-=6283.1853f;
-  const float t=s->phase;
-  const int w=SEG_W,h=SEG_H;
-  SEGMENT.fadeToBlackBy(255-SEGMENT.custom2*220/255);
-  SEGMENT.blur(SEGMENT.custom1/3);
-  const int layers=1+SEGMENT.custom3/8;
-  for(int l=0;l<layers;l++) {
-    float a=t*0.65f+l*1.3f,b=t*0.43f+l*0.9f;
-    float ca=cosf(a),sa=sinf(a),cb=cosf(b),sb=sinf(b);
-    float morph=(1+sinf(t*0.6f+l*2))*0.5f;
-    float size=(0.92f+s->audio*0.3f)*(1-l*0.17f)*min(w,h)*0.36f;
+  float t=s->phase,ca=cosf(t*.65f),sa=sinf(t*.65f),cb=cosf(t*.43f),sb=sinf(t*.43f);
+  int w=SEG_W,h=SEG_H;
+  SEGMENT.fill(BLACK);
+  float ghost=constrain(s->bass*2.2f,0.0f,1.0f)*SEGMENT.custom1/255.0f;
+  float colorWave=s->mid*float(SEGMENT.custom3)/31.0f;
+  for(int l=2;l>=0;l--) {
+    if(l && ghost<.025f) continue;
+    float size=min(w,h)*.32f*(1+l*ghost*.22f);
     float px[8],py[8];
     for(int i=0;i<8;i++) {
-      float x=(i&1)?1:-1,y=(i&2)?1:-1,z=(i&4)?1:-1;
-      float d=1-morph+morph*((x*y*z>0)?1.18f:0.25f);
-      x*=d;y*=d;z*=d;
-      float X=x*ca-z*sa,Z=x*sa+z*ca,Y=y*cb-Z*sb;
-      Z=y*sb+Z*cb;
+      float d=s->from[i]+(s->to[i]-s->from[i])*blend;
+      float x=(i&1?1:-1)*d,y=(i&2?1:-1)*d,z=(i&4?1:-1)*d;
+      float X=x*ca-z*sa,Z=x*sa+z*ca,Y=y*cb-Z*sb; Z=y*sb+Z*cb;
       float q=3.6f/(4.8f-Z);
-      px[i]=(w-1)*0.5f+X*q*size;py[i]=(h-1)*0.5f+Y*q*size;
+      px[i]=(w-1)*.5f+X*q*size; py[i]=(h-1)*.5f+Y*q*size;
     }
+    uint8_t bri=l?uint8_t(ghost*(l==1?105:50)):210;
     for(int i=0;i<8;i++) for(int j=i+1;j<8;j++) {
-      int e=i^j;if(e!=1&&e!=2&&e!=4)continue;
+      int e=i^j; if(e!=1&&e!=2&&e!=4) continue;
       float dx=px[j]-px[i],dy=py[j]-py[i];
       int n=max(1,int(max(fabsf(dx),fabsf(dy))*2));
-      uint8_t hue=uint8_t(int(t*20+l*73+i*9+high*35));
-      uint32_t col=SEGMENT.color_from_palette(hue,false,false,0);
-      uint8_t bri=uint8_t(145+s->audio*100);
       for(int k=0;k<=n;k++) {
-        float f=float(k)/n;int x=int(px[i]+dx*f+0.5f),y=int(py[i]+dy*f+0.5f);
-        if(x>=0&&x<w&&y>=0&&y<h) SEGMENT.setPixelColorXY(x,y,color_fade(col,bri));
+        float f=float(k)/n; int x=int(px[i]+dx*f+.5f),y=int(py[i]+dy*f+.5f);
+        if(x<0||x>=w||y<0||y>=h) continue;
+        float wave=.5f+.5f*sinf(t*3.0f-float(y)*.35f);
+        uint8_t hue=uint8_t(int(t*12+i*9+colorWave*(65+100*wave)));
+        uint32_t col=SEGMENT.color_from_palette(hue,false,false,0);
+        SEGMENT.setPixelColorXY(x,y,color_fade(col,bri));
+      }
+    }
+    if(!l) for(int i=0;i<8;i++) {
+      int x=int(px[i]+.5f),y=int(py[i]+.5f);
+      if(x>=0&&x<w&&y>=0&&y<h) {
+        uint32_t col=SEGMENT.color_from_palette(uint8_t(int(t*12+i*9)),false,false,0);
+        SEGMENT.setPixelColorXY(x,y,color_blend(color_fade(col,210),RGBW32(255,255,255,0),uint8_t(s->high*160)));
       }
     }
   }
-  SEGMENT.blur(uint8_t(SEGMENT.custom1/4+s->audio*35));
 }
-static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "Infinity 4D Energy@Rotation,Bass,Glow,Trails,Layers;;!;;2v;sx=87,ix=102,c1=56,c2=130,c3=0,pal=11";
+static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "Infinity 4D Energy 2.0@Rotation,Beat sensitivity,Ghost,Morph time,Vocal color;;!;2v;sx=87,ix=170,c1=200,c2=90,c3=24,pal=11";
 
 /////////////////////
 //  UserMod Class  //
