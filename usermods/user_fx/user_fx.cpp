@@ -1615,6 +1615,67 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
+// INFINITY 4D Energy - audio reactive morphing wireframe
+static void mode_infinity4d(void) {
+  if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
+  struct State { float phase, audio; uint32_t last; };
+  if (!SEGENV.allocateData(sizeof(State))) FX_FALLBACK_STATIC;
+  auto *s = reinterpret_cast<State*>(SEGENV.data);
+  if (SEGENV.call == 0) { s->phase=0; s->audio=0; s->last=strip.now; SEGMENT.fill(BLACK); }
+  float dt = min(uint32_t(strip.now-s->last), uint32_t(80))*0.001f;
+  s->last=strip.now;
+  um_data_t *audio=nullptr;
+  float bass=0, mid=0, high=0;
+  if (UsermodManager::getUMData(&audio, USERMOD_ID_AUDIOREACTIVE) && audio && audio->u_data[0]) {
+    bass=constrain(*(float*)audio->u_data[0]/255.0f,0.0f,1.0f);
+    if (audio->u_data[2]) {
+      const uint8_t *fft=(const uint8_t*)audio->u_data[2];
+      bass=(fft[0]+fft[1]+fft[2])/765.0f;
+      mid=(fft[5]+fft[6]+fft[7])/765.0f;
+      high=(fft[12]+fft[13]+fft[14])/765.0f;
+    }
+  }
+  bass*=SEGMENT.intensity/255.0f;
+  s->audio+=(bass-s->audio)*0.18f;
+  s->phase+=dt*(0.15f+SEGMENT.speed/100.0f+mid*0.3f);
+  if(s->phase>6283.1853f) s->phase-=6283.1853f;
+  const float t=s->phase;
+  const int w=SEG_W,h=SEG_H;
+  SEGMENT.fadeToBlackBy(255-SEGMENT.custom2*220/255);
+  SEGMENT.blur(SEGMENT.custom1/3);
+  const int layers=1+SEGMENT.custom3/8;
+  for(int l=0;l<layers;l++) {
+    float a=t*0.65f+l*1.3f,b=t*0.43f+l*0.9f;
+    float ca=cosf(a),sa=sinf(a),cb=cosf(b),sb=sinf(b);
+    float morph=(1+sinf(t*0.6f+l*2))*0.5f;
+    float size=(0.92f+s->audio*0.3f)*(1-l*0.17f)*min(w,h)*0.36f;
+    float px[8],py[8];
+    for(int i=0;i<8;i++) {
+      float x=(i&1)?1:-1,y=(i&2)?1:-1,z=(i&4)?1:-1;
+      float d=1-morph+morph*((x*y*z>0)?1.18f:0.25f);
+      x*=d;y*=d;z*=d;
+      float X=x*ca-z*sa,Z=x*sa+z*ca,Y=y*cb-Z*sb;
+      Z=y*sb+Z*cb;
+      float q=3.6f/(4.8f-Z);
+      px[i]=(w-1)*0.5f+X*q*size;py[i]=(h-1)*0.5f+Y*q*size;
+    }
+    for(int i=0;i<8;i++) for(int j=i+1;j<8;j++) {
+      int e=i^j;if(e!=1&&e!=2&&e!=4)continue;
+      float dx=px[j]-px[i],dy=py[j]-py[i];
+      int n=max(1,int(max(fabsf(dx),fabsf(dy))*2));
+      uint8_t hue=uint8_t(int(t*20+l*73+i*9+high*35));
+      uint32_t col=SEGMENT.color_from_palette(hue,false,false,0);
+      uint8_t bri=uint8_t(145+s->audio*100);
+      for(int k=0;k<=n;k++) {
+        float f=float(k)/n;int x=int(px[i]+dx*f+0.5f),y=int(py[i]+dy*f+0.5f);
+        if(x>=0&&x<w&&y>=0&&y<h) SEGMENT.setPixelColorXY(x,y,color_fade(col,bri));
+      }
+    }
+  }
+  SEGMENT.blur(uint8_t(SEGMENT.custom1/4+s->audio*35));
+}
+static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "Infinity 4D Energy@Rotation,Bass,Glow,Trails,Layers;;!;;2v;sx=87,ix=102,c1=56,c2=130,c3=0,pal=11";
+
 /////////////////////
 //  UserMod Class  //
 /////////////////////
@@ -1638,6 +1699,7 @@ class UserFxUsermod : public Usermod {
 
     // use id=255 for all custom user FX (the final id is assigned when adding the effect)
 
+    strip.addEffect(255, &mode_infinity4d, _data_FX_MODE_INFINITY4D);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
