@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 4.2 PL. All ten effects share one music engine.
+// Infinity30 | 4.3 PL. All ten effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -2253,15 +2253,23 @@ struct Colour {
          | (uint32_t(sat(gg*gain)*255.f+.5f)<<8) | uint32_t(sat(bb*gain)*255.f+.5f);
   }
 };
+// A normal fade starts fully transparent. That would hide the first
+// lightning strike or pressure wave on the very hit which selected it.
+// Keep the original eligibility and holdoff in musicalMotion().
+static inline float sceneBlend(const Env& s) {
+  if(s.fade<1.f && s.origin!=s.active && (s.active==4 || s.active==modeStorm))
+    return .44f+.56f*smooth(1.63f*s.fade);
+  return smooth(s.fade);
+}
 // Blend the two response profiles along with the actual scene transition.
 static inline float accentAmount(const Env& s) {
   static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f};
   const float before=weight[s.origin];
-  return before+(weight[s.active]-before)*smooth(s.fade);
+  return before+(weight[s.active]-before)*sceneBlend(s);
 }
 static Colour lighting(const Env& s,float colorValue) {
   // The speaker keeps the v3.7 envelope. Fade brightness smoothly in a mix.
-  const float blend=smooth(s.fade);
+  const float blend=sceneBlend(s);
   const float speakerPart=(s.active==4?blend:0.f)+(s.origin==4?1.f-blend:0.f);
   float v=smooth(colorValue/220.f);
   const float punch=accentAmount(s);
@@ -2371,6 +2379,7 @@ static inline float polar(float x,float y) {
   const float angle=a>=b ? f : 1.f-f;
   return (x<0.f)!=(y<0.f)?-angle:angle;
 }
+struct WaterFront { float radius,gain,mass,invWidth; };
 struct Frame {
   float ca,sa,zoom,colour,glint,phase,flow,breath,beamX,beamY,snap;
   float thick,lead,halo,lx,ly;
@@ -2378,6 +2387,7 @@ struct Frame {
   // Per-scene constants for the inner loop. Rings use centre offset,
   // radius, inverse radius and a squared clipping threshold.
   float pupil,wind,spin,bend,warp;
+  WaterFront wake[2];
 };
 static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
   float a=s.phase*(fx==1?.36f:(fx==2?-.23f:(fx==4?.93f:.29f)));
@@ -2394,7 +2404,7 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
           sat(.58f*s.treble+1.05f*s.spark),wave,s.phase,2.f*s.depth-1.f,
           cosf(wave),sinf(wave),s.snap,sat(s.weight*1.19f+.18f*s.depth),sat(1.8f*s.lead),
           sat(.93f*s.sheen+.40f*s.bass+.22f*s.depth+.65f*s.returnGlow),cosf(s.voxPhase),sinf(s.voxPhase),
-          e.low,e.body,e.note,e.voice,e.air,s.hit,cosf(twist),sinf(twist),0.f,0.f,0.f,0.f,0.f};
+          e.low,e.body,e.note,e.voice,e.air,s.hit,cosf(twist),sinf(twist),0.f,0.f,0.f,0.f,0.f,{}};
   if(fx==1) {
     p.pupil=4.52f+1.84f*p.low-.93f*p.note+.42f*p.zoom;
     p.wind=6.47f+1.38f*p.zoom+.63f*p.note+.38f*p.voice;
@@ -2410,7 +2420,27 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
     p.bend=SEGMENT.check2 ? sinf(2.f*e.drift+.82f+.36f*e.note) : .90f;
     p.warp=s.voxPhase*.15915494f;
   }
-  if(fx==4) return p;
+  if(fx==4) {
+    // The sub uses the five mode-specific fields for water lighting.
+    // Glide the reflected light with the music, independent of the beat clock.
+    p.pupil=quickCosine(e.drift+s.travel);
+    p.wind=quickSine(e.drift+s.travel);
+    p.spin=sat(.71f*e.low+.52f*s.bass);
+    p.bend=.87f+.22f*(.60f+.29f*e.voice+.11f*e.air);
+    p.warp=.20f+.39f*p.spin;
+    // Width, energy and dispersion are common to every point on a crest.
+    for(int i=0;i<2;++i) {
+      const Wave& w=s.pulse[i];
+      if(w.level<=0.f) continue;
+      const float reach=w.radius-4.23f;
+      const float decay=1.f-smooth((reach-8.42f)*.088f);
+      const float mass=sat(.39f*p.spin+1.56f*(w.level-.58f));
+      p.wake[i]=WaterFront{6.96f+reach*1.017f,w.level*decay*(i==1?.51f:1.f),
+                           mass,1.f/(.90f+.35f*mass)};
+    }
+    return p;
+  }
+
   p.glint=sat(p.glint+.43f*e.air);
   p.lead=sat(p.lead+.58f*e.voice);
   p.halo=sat(p.halo+.26f*e.body);
@@ -2534,11 +2564,73 @@ static inline Ink plasma(float x,float y,float r,const Frame &p) {
 }
 // Techno Sub | moving dust cap, dark rubber surround, indexed rim and two
 // outward-travelling pressure fronts. Distances are in 30x30 matrix pixels.
-static Ink speaker(float x,float y,float radius,const Frame &p,const Wave *pulses) {
+// Signed distance to a wave on a shallow, rippled surface. The two
+// opposite highlights share the same normal, preserving half-turn symmetry.
+static inline Ink speakerWater(float x,float y,float radius,const Frame &p,
+                              Ink cone) {
+  // Skip the flat water before deriving the surface normal.
+  if((p.wake[0].gain<=0.f || radius>p.wake[0].radius+4.9f || radius<p.wake[0].radius-13.8f) &&
+     (p.wake[1].gain<=0.f || radius>p.wake[1].radius+4.9f || radius<p.wake[1].radius-13.8f))
+    return cone;
+  const float outside=smooth((radius-4.34f)*.72f);
+  const float inv=1.f/radius;
+  const float nx=x*inv,ny=y*inv;
+  const float ux=nx*p.pupil+ny*p.wind;
+  const float uy=ny*p.pupil-nx*p.wind;
+  const float axis=ux*ux-uy*uy;
+  const float facets=2.f*axis*axis-1.f;
+  const float bend=(.53f*axis+.39f*facets+.65f*ux*uy)*p.warp;
+  const float surface=radius+outside*(bend+.126f*ny*ny*(radius-4.34f));
+  const float refraction=(.49f+1.08f*p.spin)*(facets*uy*ux+.31f*axis);
+  const float ripples=axis*(2.f*facets-1.f);
+  const float glare=ripples*ripples;
+  const float light=sat(.5f+.5f*axis);
+  const float caustic=light*light*light;
+  const float opposite=(1.f-light)*(1.f-light);
+  const Ink frost={.68f,.95f,1.f}, deep={.12f,.025f,.89f};
+  const Ink film=mixInk({.012f,.84f,1.f},{.30f,.014f,1.f},.54f-.41f*axis);
+  const Ink rim=mixInk({.014f,.93f,1.f},{.93f,.035f,.46f},p.colour*.73f+.24f*opposite);
+  const float detail=glare*(.70f+.30f*facets);
+  const float drift=.28f*axis+.19f*facets+.55f*refraction;
+  // Draw the older wake first. A new depression can hide a previous crest.
+  for(int i=1;i>=0;--i) {
+    const WaterFront& w=p.wake[i];
+    if(w.gain<=0.f) continue;
+    const float d=surface-w.radius+refraction*.22f;
+    if(d>3.9f || d< -10.2f) continue;
+    const float strength=outside*w.gain;
+    const float mass=w.mass;
+    const float second=d+4.18f-drift;
+    const float third=d+7.79f-.57f*axis+.50f*refraction;
+    const float top=ridge(d*w.invWidth,1.f);
+    const float face=ridge(d+.42f,2.25f);
+    const float hollow=ridge(d+1.90f,1.66f);
+    const float crest=ridge(second,1.14f);
+    const float swell=ridge(second+.35f,2.09f);
+    const float ripple=ridge(third,1.31f);
+    const float lens=crest*.58f+top+.26f*ripple;
+    const float trough=.93f*hollow+.61f*ridge(second+1.66f,1.35f);
+    cone=cone*(1.f-strength*sat(trough+(.71f*face+.41f*swell)));
+    // Shadow, coloured slope, reflected sky and a narrow specular lip.
+    Ink c=deep*((.16f+.15f*mass)*ridge(d-1.10f,2.46f)+.28f*swell);
+    c=c+rim*((.76f+.48f*mass)*top+(.28f+.50f*caustic)*face);
+    c=c+film*((.38f+.41f*mass+.26f*opposite)*crest+.60f*mass*mass*ripple);
+    c=c+frost*((.10f+1.26f*caustic+.35f*p.glint)*ridge(d-.29f,.95f)
+              +(.08f+.79f*opposite)*ridge(second-.24f,.84f)
+              +(.065f+.32f*glare)*mass*ripple+.26f*detail*lens);
+    cone=cone+c*(strength*p.bend);
+    // The short glancing reflection follows the back slope towards the cone.
+    const float reflected=ridge(second+1.89f+refraction,1.19f);
+    cone=cone+rim*(strength*.49f*detail*reflected);
+  }
+  return cone;
+}
+static Ink speaker(float x,float y,float radius,const Frame &p) {
   const Ink aqua={.01f,.83f,1.f}, violet={.36f,.045f,1.f}, rose={1.f,.025f,.30f};
   const Ink white={.85f,.97f,1.f};
   // Scale just the housing by 0.84. Keep full travel to the corners.
   const float r=radius*(1.f/.84f);
+  const float panelX=x,panelY=y;
   x*=1.f/.84f; y*=1.f/.84f;
   Ink c{};
   // No cone, rim, arc or halo reaches 12.5 housing units.
@@ -2569,23 +2661,7 @@ static Ink speaker(float x,float y,float radius,const Frame &p,const Wave *pulse
     float arcs=ridge(r-(9.1f+1.42f*p.snap),1.20f)*smooth((3.92f-lowOf(u,v))*.74f);
     c=c+Ink{1.f,.35f,.04f}*(.93f*p.snap*arcs);
   }
-  if(radius>4.18f) {
-    float outside=smooth((radius-4.18f)*.63f);
-    for(int i=0;i<2;++i) {
-      const Wave &w=pulses[i];
-      if(w.level<=0.f) continue;
-      float d=radius-w.radius;
-      if(d< -6.f || d>4.5f) continue;
-      float tail=1.f-smooth((w.radius-13.5f)*.101f);
-      float strength=outside*w.level*tail;
-      Ink front=mixInk(aqua,rose,sat(.13f+.050f*(w.radius-4.23f)+.31f*p.colour));
-      float core=ridge(d,1.35f);
-      float halo=ridge(d+.53f,3.35f);
-      float echo=ridge(d+3.20f,1.03f);
-      c=c+(front*(1.03f*core+(.15f+.14f*p.halo)*halo)+violet*((.13f+.29f*p.zoom+.22f*p.halo)*echo)+
-           white*(.22f+.32f*p.glint)*ridge(d,.82f))*strength;
-    }
-  }
+  if(radius>4.34f) return speakerWater(panelX,panelY,radius,p,c);
   return c;
 }
 // Sześcian 4D. A single square is extruded along its normal and projected
@@ -2951,7 +3027,7 @@ static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p,c
     case 1: return rings(x,y,p);
     case 2: return lotus(x,y,r,p);
     case 3: return plasma(x,y,r,p);
-    case 4: return speaker(x,y,r,p,s.pulse);
+    case 4: return speaker(x,y,r,p);
     case modeHypno: return hypnosis(r,polar(x,y),p,s);
     default: return Ink{}; // wireframe drawn after the background
   }
@@ -3305,7 +3381,7 @@ static void render(uint8_t startMode) {
   if(first) { reset(s,startMode,now); s.hasCanvas=canvas; }
   advance(s,listen(),startMode,now,first);
   if(s.visible<=0.f) { SEGMENT.fill(BLACK); return; }
-  const float f=smooth(s.fade);
+  const float f=sceneBlend(s);
   const float opacity=(s.active==mode4D?f:0.f)+(s.origin==mode4D?1.f-f:0.f);
   const float sky=(s.active==modeAurora?f:0.f)+(s.origin==modeAurora?1.f-f:0.f);
   const float storm=(s.active==modeStorm?f:0.f)+(s.origin==modeStorm?1.f-f:0.f);
