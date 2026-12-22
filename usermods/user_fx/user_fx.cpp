@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 3.9 PL. All eight effects share one music engine.
+// Infinity30 | 4.0 PL. All eight effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -1639,6 +1639,7 @@ struct Env {
   float noise, prevPunch, prevClap, prevAir;
   float impactMean, zoomPeak, zoom, clapEdge;
   bool awake, waitingDrop;
+  uint8_t facet, shapeTarget;
   Wave pulse[2];
   float support, depth, emphasis, foundation;
   bool hasMusic, mixReady, turnReady;
@@ -1923,6 +1924,7 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
                        bool stable,bool kicked) {
   Expression& e=s.music;
   if(!s.awake || !stable) {
+    s.facet=s.shapeTarget=0;
     // Re-learn the balance of a new source. Keep the sky still in the dark.
     float oldPosition=e.drift;
     e=Expression{};
@@ -1960,11 +1962,28 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
   e.drift=wrap(e.drift+dt*movement*.74f*sign,tau);
   // Blur attacks only for the sky. A regular beat leaves no sharp flash.
   e.bloom=track(e.bloom,SEGMENT.check3?s.flash:0.f,dt,4.0f,2.7f);
-  // A smaller extrusion for clearly detected, less forceful kicks. A bass
-  // drone on its own can only prolong a previous gesture.
-  const float lift=kicked ? .32f+.23f*q[0]+.12f*s.zoomPeak : 0.f;
-  e.push=fmaxf(lift,e.push/(1.f+dt*(6.9f-4.9f*e.low)));
-  e.dimensional=track(e.dimensional,e.push,dt,12.f,5.1f);
+  // Drive the extruded shape from real attacks. Retain the 3D silhouette
+  // between beats, then let it close in a break without inventing beats.
+  const float period=fminf(880.f,fmaxf(365.f,s.period));
+  const float age=s.seen ? float(s.last-s.lastHit)/period : 4.f;
+  if(kicked) e.push=.87f+.09f*q[0]+.04f*s.zoomPeak;
+  const float hold=1.17f+.35f*e.low+.24f*e.swell;
+  const float keep=1.f-smooth((age-hold)*.99f);
+  const float rest=sat(1.f-float(s.last-s.lastAudio)*.00115f);
+  const float target=e.push*keep*rest;
+  e.dimensional=track(e.dimensional,target,dt,10.4f,5.7f);
+  if(e.dimensional<.001f && !target) e.dimensional=0.f;
+
+  // A second timbre can fold the spinning cube into an octahedron.
+  // Never change on a beat count. Hysteresis keeps a sustained timbre steady.
+  if(!s.seen || age>hold || e.dimensional<.65f) s.shapeTarget=0;
+  else if(kicked && s.zoomPeak>.52f) s.shapeTarget=0;
+  else if(e.voice>.48f && e.note>.48f && s.zoom<.23f && e.air<.63f) s.shapeTarget=1;
+  else if(s.snap>.70f && e.air>.34f && !kicked && e.voice>.20f) s.shapeTarget=1;
+  else if(e.voice<.12f && s.snap<.08f && e.low>.53f) s.shapeTarget=0;
+  const float goal=s.shapeTarget ? 1.f : 0.f;
+  const float next=track(s.facet*(1.f/255.f),goal,dt,6.6f,5.6f);
+  s.facet=next<.025f?0:(next>.975f?255:uint8_t(next*255.f+.5f));
 }
 // Separate opening and closing thresholds keep the LEDs dark between songs.
 // The gap after the last sound is long enough to finish the travelling rings.
@@ -2213,6 +2232,9 @@ static inline float accentAmount(const Env& s) {
   return before+(weight[s.active]-before)*smooth(s.fade);
 }
 static Colour lighting(const Env& s,float colorValue) {
+  // The speaker keeps the v3.7 envelope. Fade brightness smoothly in a mix.
+  const float blend=smooth(s.fade);
+  const float speakerPart=(s.active==4?blend:0.f)+(s.origin==4?1.f-blend:0.f);
   float v=smooth(colorValue/220.f);
   const float punch=accentAmount(s);
   const float shade=1.f-punch;
@@ -2223,6 +2245,12 @@ static Colour lighting(const Env& s,float colorValue) {
   float glow=s.visible*(.30f+.50f*level+.095f*s.music.note+.075f*s.bass+
                 punch*(.125f*s.hit+.15f*s.zoom+.07f*s.chord+.24f*s.returnGlow));
   glow*=SEGMENT.check3 ? .91f-.19f*punch : (.94f+(.22f*s.hit-.06f)*punch);
+  if(speakerPart>0.f) {
+    float classic=s.visible*(.31f+.52f*s.energy+.125f*s.hit+.15f*s.zoom+.075f*s.bass+
+                            .07f*s.chord+.24f*s.returnGlow);
+    classic*=SEGMENT.check3 ? .72f : (.88f+.22f*s.hit);
+    glow=speakerPart>=1.f ? classic : glow+(classic-glow)*speakerPart;
+  }
   return {1.f-2.f*x,x-y,x+y,glow};
 }
 struct Frame {
@@ -2246,6 +2274,7 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
           cosf(wave),sinf(wave),s.snap,sat(s.weight*1.19f+.18f*s.depth),sat(1.8f*s.lead),
           sat(.93f*s.sheen+.40f*s.bass+.22f*s.depth+.65f*s.returnGlow),cosf(s.voxPhase),sinf(s.voxPhase),
           e.low,e.body,e.note,e.voice,e.air,s.hit,cosf(twist),sinf(twist)};
+  if(fx==4) return p;
   p.glint=sat(p.glint+.43f*e.air);
   p.lead=sat(p.lead+.58f*e.voice);
   p.halo=sat(p.halo+.26f*e.body);
@@ -2361,7 +2390,7 @@ static Ink speaker(float x,float y,float radius,const Frame &p,const Wave *pulse
   const float r=radius*(1.f/.84f);
   x*=1.f/.84f; y*=1.f/.84f;
   const float u=fabsf(x*p.ca+y*p.sa),v=fabsf(y*p.ca-x*p.sa);
-  float push=sat(.40f*p.hit+.55f*p.zoom+.25f*p.low);
+  float push=p.zoom;
   float cap=1.38f+.94f*push;
   float cone=3.64f+.66f*push;
   float wall=5.32f+.27f*push;
@@ -2374,7 +2403,7 @@ static Ink speaker(float x,float y,float radius,const Frame &p,const Wave *pulse
   c=c+violet*(.10f*ridge(r-2.85f,2.1f)+(.23f+.38f*push)*ridge(r-cone,1.13f));
   Ink rim=mixInk(aqua,rose,.14f+.53f*p.colour);
   c=c+rim*((.34f+.52f*blade+.12f*push)*ridge(r-wall,1.00f+.39f*p.thick));
-  c=c+white*(ridge(r-wall,.84f)*((.18f+.53f*p.air)*screw));
+  c=c+white*(ridge(r-wall,.84f)*(.18f*screw));
   c=c+violet*((.11f+.26f*push+.23f*p.halo)*ridge(r-wall-.74f,2.56f));
   // Four rotating segments make the speed and direction visible between kicks.
   float sweep=ridge(r-(7.04f+.34f*p.zoom),1.04f);
@@ -2398,7 +2427,7 @@ static Ink speaker(float x,float y,float radius,const Frame &p,const Wave *pulse
       float core=ridge(d,1.35f);
       float halo=ridge(d+.53f,3.35f);
       float echo=ridge(d+3.20f,1.03f);
-      c=c+(front*(1.03f*core+(.15f+.14f*p.halo)*halo)+violet*((.085f+.16f*p.zoom+.08f*p.halo+.43f*p.low)*echo)+
+      c=c+(front*(1.03f*core+(.15f+.14f*p.halo)*halo)+violet*((.13f+.29f*p.zoom+.22f*p.halo)*echo)+
            white*(.22f+.32f*p.glint)*ridge(d,.82f))*strength;
     }
   }
@@ -2413,23 +2442,31 @@ struct CubePoint {
 struct CubeMesh {
   CubePoint points[8];
   float facing[3];
-  float unit, depth;
+  float unit, depth, fold, otherFace, rearX, rearOther;
 };
 static void projectCube(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h) {
-  // Let the square settle between drum accents. A regular kick opens
-  // the cube partway, a stronger one carries it through the full stroke.
-  const float kickLift=sat((s.music.dimensional-.14f)*2.10f);
+  // The bass can keep a strong extrusion open across successive kicks.
+  const float kickLift=s.music.dimensional;
   const float extent=fmaxf(s.depth,kickLift);
   const float depth=smooth((extent-.015f)*1.08f);
   mesh.depth=depth;
+  // Collapse the two opposite X edges at y=-z. The y=z vertices form
+  // a square equator, whose other two sides appear as the poles close.
+  const float fold=smooth(s.facet*(1.f/255.f))*smooth((depth-.68f)*3.125f);
+  mesh.fold=fold;
+  const float belt=1.f-.2928932188f*fold;
   const float side=float(w<h?w:h);
   const float unit=side/30.f;
   mesh.unit=unit;
   // Tilting about the two local axes reveals three faces. The rotation in
   // screen space follows the integrated musical speed, including reversals.
-  const float a=depth*(.72f+.24f*sinf(.67f*s.phase+.22f));
-  const float b=depth*(.46f+.13f*s.music.note+.17f*cosf(.79f*s.phase+.5f));
-  const float roll=s.phase*.31f+.12f*sinf(s.travel)+.18f*(s.music.voice-s.music.body);
+  const float spin=sinf(1.43f*s.phase+.22f);
+  const float a=depth*(.77f+.41f*spin-fold*(.17f+.23f*spin));
+  const float nod=cosf(.87f*s.phase+.5f);
+  const float b=depth*(.49f+.13f*s.music.note+.17f*nod-
+                       fold*(.34f+.07f*s.music.note+.08f*nod));
+  const float cp=cosf(.78539816f*fold),sp=sinf(.78539816f*fold);
+  const float roll=s.phase*.62f+.12f*sinf(s.travel)+.16f*(s.music.voice-s.music.body);
   const float ca=cosf(a),sa=sinf(a),cb=cosf(b),sb=sinf(b);
   const float cr=cosf(roll),sr=sinf(roll);
   const float motion=(.16f+.57f*s.lead+.26f*s.mid)*unit;
@@ -2440,12 +2477,24 @@ static void projectCube(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h) {
   const float voice=sat(s.mid*1.6f+.66f*s.chord)*chroma;
   const float angle=s.hue+chroma*(.42f*s.chord+.44f*s.mid-.19f*s.bass);
   constexpr float camera=6.9f;
-  mesh.facing[0]=smooth((camera*sa*cb-1.f)*.64f);
-  mesh.facing[1]=smooth((camera*sb-1.f)*.64f);
-  mesh.facing[2]=1.f;
+  const float cxView=camera*sa*cb;
+  const float cyView=camera*(sb*cp+ca*cb*sp);
+  const float czView=camera*(ca*cb*cp-sb*sp);
+  const float slope=(1.f-belt)/(1.f+belt);
+  const float lean=.5f*fold*(cyView-czView);
+  mesh.facing[0]=smooth((cxView+lean-1.f)*.64f);
+  mesh.otherFace=smooth((cxView-lean-1.f)*.64f);
+  mesh.facing[1]=smooth((cyView+slope*czView-1.f+slope)*.64f);
+  mesh.facing[2]=smooth((czView+slope*cyView-1.f+slope)*.64f);
+  mesh.rearX=smooth((-cxView+lean-1.f)*.64f);
+  mesh.rearOther=smooth((-cxView-lean-1.f)*.64f);
   float limit=1.f;
   for(int i=0;i<8;i++) {
-    const float x=i&1?1.f:-1.f, y=i&2?1.f:-1.f, z=i&4?depth:-depth;
+    const bool pole=((i&2)!=0)!=((i&4)!=0);
+    const float x=(i&1?1.f:-1.f)*(pole ? 1.f-fold : 1.f);
+    const float yy=(i&2?1.f:-1.f)*(pole ? 1.f : belt);
+    const float zz=(i&4?depth:-depth)*(pole ? 1.f : belt);
+    const float y=yy*cp-zz*sp, z=zz*cp+yy*sp;
     const float rx=x*ca-z*sa, rz=x*sa+z*ca;
     const float ry=y*cb-rz*sb, tz=y*sb+rz*cb;
     const float q=camera/(camera-tz);
@@ -2466,7 +2515,7 @@ static void projectCube(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h) {
   const float margin=fmaxf(.6f,1.50f*unit)+fmaxf(fabsf(dx),fabsf(dy));
   // A 10.5-pixel square grows into a cube with a ~15-pixel edge.
   // Perspective and rotation add to its footprint. Keep every corner inside.
-  const float desired=unit*(5.25f+depth*(2.20f+.50f*s.zoom));
+  const float desired=unit*(5.25f+depth*(2.10f+.69f*s.zoom+.23f*s.hit+1.15f*fold));
   const float size=fminf(desired,fmaxf(.2f,.5f*side-margin)/limit);
   for(CubePoint& p:mesh.points) {p.x=cx+p.x*size; p.y=cy+p.y*size;}
 }
@@ -2480,7 +2529,7 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light) {
   const float shine=sat(.47f*s.treble+.95f*s.spark+.48f*s.music.air+.23f*s.music.note);
   const float core=(1.03f+.09f*d+.25f*sat(s.weight*1.35f))*unit;
   const float coreInv=1.f/(core*core), unitInv=1.f/(unit*unit);
-  const float radius=unit*(halo>.001f?3.96f:1.55f);
+  const float radius=unit*(halo>.001f?3.32f:1.55f);
   const float reach2=radius*radius;
   const Ink white={.81f,.94f,1.f};
   const Ink gold={1.f,.47f,.12f};
@@ -2497,14 +2546,23 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light) {
   };
   for(int i=0;i<8;i++) {
     const CubePoint& p=mesh.points[i];
-    for(int ax=0;ax<3;ax++) {
-      const int bit=1<<ax;
-      if((i&bit) || (d<=.002f && (ax==2 || !(i&4)))) continue;
+    for(int ax=0;ax<4;ax++) {
+      const bool equator=ax==3;
+      const int bit=equator?6:1<<ax;
+      if((i&bit) || (d<=.002f && (ax==2 || !(i&4))) || (equator && mesh.fold<=.01f)) continue;
       const CubePoint& q=mesh.points[i|bit];
       float face=0.f;
-      for(int k=0;k<3;k++) if(k!=ax && (i&(1<<k))) face=fmaxf(face,mesh.facing[k]);
-      const float emerge=(ax<2 && (i&4)) ? 1.f : smooth(d*3.4f);
-      const float strength=gain*emerge*(.26f+.74f*face);
+      if(equator) face=(i&1)?fmaxf(mesh.facing[0],mesh.otherFace):fmaxf(mesh.rearX,mesh.rearOther);
+      else {
+        const int half=(ax==1) ? ((i&4)?0:1) : ((i&2)?1:0);
+        if(ax!=0) face=(i&1) ? (half?mesh.facing[0]:mesh.otherFace) :
+                              (half?mesh.rearX:mesh.rearOther);
+        if(ax!=1 && (i&2)) face=fmaxf(face,mesh.facing[1]);
+        if(ax!=2 && (i&4)) face=fmaxf(face,mesh.facing[2]);
+      }
+      const float emerge=equator ? smooth(mesh.fold*1.50f) :
+          ((ax<2 && (i&4)) ? 1.f : smooth(d*3.4f));
+      const float strength=gain*emerge*(.18f+.82f*face);
       if(strength<.001f) continue;
       const float dx=q.x-p.x,dy=q.y-p.y;
       const float len2=dx*dx+dy*dy;
@@ -2517,10 +2575,11 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light) {
       const int lo=int(fmaxf(0.f,ceilf(fminf(u0,u0+du)-radius)));
       const int hi=int(fminf(float(us-1),floorf(fmaxf(u0,u0+du)+radius)));
       const float shortRadius=radius*sqrtf(len2)/fabsf(du);
+      const float invDu=1.f/du;
       const float sweep=.5f+.5f*sinf(s.voxPhase+.81f*i+1.15f*ax);
       for(int u=lo;u<=hi;u++) {
         const float rel=u-u0;
-        const float mid=v0+dv*sat(rel/du);
+        const float mid=v0+dv*sat(rel*invDu);
         const int from=int(fmaxf(0.f,ceilf(mid-shortRadius)));
         const int to=int(fminf(float(vs-1),floorf(mid+shortRadius)));
         for(int v=from;v<=to;v++) {
@@ -2531,7 +2590,7 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light) {
           const float r=r2*unitInv;
           const float body=sat(1.f-r2*coreInv);
           const float shineLine=sat(1.f-r*1.32f);
-          const float glow1=sat(1.f-r*.162f),glow2=sat(1.f-r*.065f);
+          const float glow1=sat(1.f-r*.162f),glow2=sat(1.f-r*.092f);
           const float glow=aura*(.39f*glow1*glow1+.18f*glow2*glow2);
           const float level=strength*(.94f+.13f*(p.z+(q.z-p.z)*t));
           const float tip=smooth((fabsf(t-.5f)-.36f)*7.15f);
@@ -2545,63 +2604,136 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light) {
     }
   }
 }
-// Pulse Weave. Two projected helical ribbons with alternating occlusion.
-// All lengths below refer to the 30x30 design grid, scaled by render().
-static inline Ink weave(float x,float y,float r,const Frame &p,const Wave *pulses) {
-  const float u=x*p.ca+y*p.sa, v=y*p.ca-x*p.sa;
-  const float au=fabsf(u);
-  if(au>19.6f || fabsf(v)>13.9f) return Ink{};
-  const float k=.247f+.040f*p.breath+.021f*p.colour;
-  const float theta=k*u+p.phase;
-  const float sn=sinf(theta),cs=cosf(theta);
-  // A slow bend in the axis follows the music, independently of the twist.
-  const float bend=.157f*u+.57f*p.beamY;
-  const float bow=1.11f+.83f*p.note+1.71f*p.voice;
-  const float spine=bow*sinf(bend);
-  const float slope=.157f*bow*cosf(bend);
-  float surge=0.f;
-  for(unsigned i=0;i<2;++i) {
-    const Wave &w=pulses[i];
-    if(w.level<=0.f) continue;
-    // The beat leaves the centre in both directions. The tail follows it.
-    float d=au-(w.radius-4.23f)*1.44f;
-    surge+=w.level*(ridge(d,2.38f)+.36f*ridge(d+2.25f,3.8f));
+// Two helices, evaluated on 41 transverse sections of the 30-pixel grid.
+// 984 bytes of scratch, local to the current frame. No per-pixel sines,
+// cosines, roots or divisions. Interpolate the centre and width of each
+// strand so the bend remains smooth at oblique angles.
+struct RibbonSection {
+  int16_t centre[2];
+  uint16_t normal[2];
+  uint8_t width[2], body[2], soft[2], face[2], fade[2];
+  uint8_t shade, seam, pulse, thread, clap;
+};
+struct Ribbons {
+  RibbonSection table[41];
+  int haloQ,crestQ;
+  static inline uint8_t byteLevel(float a) { return uint8_t(255.f*sat(a)+.5f); }
+  void prepare(const Frame& p,const Wave* waves) {
+    const float amplitude=4.93f+2.48f*p.zoom+1.38f*p.note+.65f*p.low;
+    crestQ=int((amplitude+1.6f)*256.f+.5f);
+    haloQ=int((.16f+.24f*p.halo)*256.f+.5f);
+    const float k=.247f+.040f*p.breath+.021f*p.colour;
+    const float bow=1.11f+.83f*p.note+1.71f*p.voice;
+    const float csStep=cosf(k),snStep=sinf(k);
+    const float first=p.phase-20.f*k;
+    float sn=sinf(first),cs=cosf(first);
+    const float angle=-3.14f+.57f*p.beamY;
+    float ax=sinf(angle),ay=cosf(angle);
+    const float ac=cosf(.157f),as=sinf(.157f);
+    for(int j=0;j<=40;++j) {
+      RibbonSection& row=table[j];
+      const float u=float(j-20);
+      float pulse=0.f;
+      for(int i=0;i<2;++i) {
+        const Wave& w=waves[i];
+        if(w.level<=0.f) continue;
+        const float delta=fabsf(u)-(w.radius-4.23f)*1.44f;
+        pulse+=w.level*(ridge(delta,2.38f)+.36f*ridge(delta+2.25f,3.8f));
+      }
+      const float thread=p.voice*ridge(u-12.6f*p.ly,3.55f)+.52f*p.note*ridge(u+11.5f*p.ly,3.8f);
+      const float halfWidth=1.26f+.41f*p.thick+.20f*pulse+.24f*thread;
+      const float glint=sat((.5f+.5f*(cs*p.lx+sn*p.ly))*(.34f+1.4f*p.lead));
+      row.shade=byteLevel(.5f+.4f*sn*p.lx+.24f*cs*p.ly+.14f*p.colour);
+      row.seam=byteLevel(.26f+.52f*glint);
+      row.thread=byteLevel((ridge(sn,.46f)*.95f*p.glint+.91f*thread)/2.5f);
+      row.clap=byteLevel(.95f*p.snap*ridge(cs,.59f));
+      row.pulse=byteLevel(pulse/2.8f);
+      for(unsigned i=0;i<2;++i) {
+        const float sign=i ? -1.f : 1.f;
+        const float pos=bow*ax+sign*amplitude*sn;
+        const float slope=.157f*bow*ay+sign*amplitude*k*cs;
+        const float z=.5f+.5f*sign*cs;
+        const float width=halfWidth*(.83f+.29f*z);
+        row.centre[i]=int16_t(pos*1024.f);
+        row.normal[i]=uint16_t(16384.f/sqrtf(1.f+slope*slope)+.5f);
+        row.width[i]=byteLevel(width*.32f);
+        row.body[i]=byteLevel(1.f/width);
+        row.soft[i]=byteLevel(2.6f/(width+1.79f));
+        row.face[i]=byteLevel(.50f+.48f*z);
+        row.fade[i]=byteLevel(1.f-.96f*smooth((.5f-z)*3.f)*ridge(sn,.62f));
+      }
+      const float nextSn=sn*csStep+cs*snStep, nextAx=ax*ac+ay*as;
+      cs=cs*csStep-sn*snStep; sn=nextSn;
+      ay=ay*ac-ax*as; ax=nextAx;
+    }
   }
-  const float amplitude=4.93f+2.48f*p.zoom+1.38f*p.note+.65f*p.low;
-  const float lateral=amplitude*sn;
-  const float deriv=amplitude*k*cs;
-  const float depth=.5f+.5f*cs;
-  const float crossing=ridge(sn,.46f);
-  const float gradient=sat(.5f+.40f*sn*p.lx+.24f*cs*p.ly+.14f*p.colour);
-  const Ink cool=mixInk({.17f,.07f,1.f},{.01f,.98f,.79f},gradient);
-  const Ink warm=mixInk({1.f,.025f,.30f},{1.f,.56f,.038f},gradient);
-  const Ink ice={.77f,.97f,1.f}, gold={1.f,.86f,.57f};
-  const float thread=p.voice*ridge(u-12.6f*p.ly,3.55f)+.52f*p.note*ridge(u+11.5f*p.ly,3.8f);
-  float halfWidth=1.26f+.41f*p.thick+.20f*surge+.24f*thread;
-  auto strand=[&](float offset,float tangent,float z,Ink pigment,Ink shine) {
-    // Dividing by the projected slope keeps the ribbon width uniform on bends.
-    const float d=offset/sqrtf(1.f+tangent*tangent);
-    float width=halfWidth*(.83f+.29f*z);
-    float body=ridge(d,width);
-    float soft=ridge(d,width+1.79f);
-    float seam=ridge(d-.39f*width,.78f);
-    float rim=ridge(d+1.06f*width,.76f);
-    float gleam=sat((.5f+.5f*(cs*p.lx+sn*p.ly))*(.34f+1.40f*p.lead));
-    float face=.50f+.48f*z;
-    Ink ink=pigment*((body+.16f*soft+.24f*p.halo*soft+.21f*rim)*face);
-    ink=ink+shine*(seam*face*(.26f+.52f*gleam)+surge*(.87f*body+.32f*soft));
-    ink=ink+shine*(body*(crossing*.95f*p.glint+.91f*thread));
-    // The farther ribbon recedes into a shadow at each crossing.
-    ink=ink*(1.f-.96f*smooth((.5f-z)*3.f)*ridge(sn,.62f));
-    return ink;
-  };
-  Ink light=strand(v-spine-lateral,slope+deriv,depth,cool,ice)
-           +strand(v-spine+lateral,slope-deriv,1.f-depth,warm,gold);
-  // A clap traces both outer crests for a fraction of a beat.
-  float crest=ridge(cs,.59f)*ridge(fabsf(v-spine)-amplitude-1.6f,1.43f);
-  light=light+gold*(p.snap*.95f*crest);
-  return light*(1.f-smooth((r-13.6f)*.16f));
-}
+  // Integer interpolation on the 30x30 grid. Positions use Q10. Widths
+  // and lighting are Q8, with signed intermediate values for the halo.
+  static inline int cross(int x,int y,int t) { return x+(((y-x)*t+128)>>8); }
+  static inline int bump(int q) {
+    if(q<=-256 || q>=256) return 0;
+    const int v=256-((q*q+128)>>8);
+    return (v*v+128)>>8;
+  }
+  inline Ink sampleQ(int u,int v,int r2) const {
+    // Radial clipping uses Q6 coordinates. Interpolation uses Q8 fractions.
+    if(r2>=1613916 || u < -20070 || u>20070 || v< -14234 || v>14234) return Ink{};
+    const int k=(u+20480)>>2;
+    const RibbonSection& a=table[k>>8];
+    const RibbonSection& b=table[(k>>8)+1];
+    const int f=k&255;
+    const int da=v-cross(a.centre[0],b.centre[0],f);
+    const int db=v-cross(a.centre[1],b.centre[1],f);
+    const int d0=(da*cross(a.normal[0],b.normal[0],f))>>16;
+    const int d1=(db*cross(a.normal[1],b.normal[1],f))>>16;
+    if((d0<-1255 || d0>1255) && (d1<-1255 || d1>1255)) return Ink{};
+    const int width0=(cross(a.width[0],b.width[0],f)*803+128)>>8;
+    const int width1=(cross(a.width[1],b.width[1],f)*803+128)>>8;
+    const bool show0=d0>=-width0-459 && d0<=width0+459;
+    const bool show1=d1>=-width1-459 && d1<=width1+459;
+    if(!show0 && !show1 && !(a.clap || b.clap)) return Ink{};
+    const int shade=cross(a.shade,b.shade,f);
+    const int pulse=(cross(a.pulse,b.pulse,f)*720)>>8;
+    const int thread=(cross(a.thread,b.thread,f)*643)>>8;
+    const int seam=cross(a.seam,b.seam,f);
+    int red=0,green=0,blue=0;
+    for(int i=0;i<2;++i) {
+      if(i ? !show1 : !show0) continue;
+      const int d=i?d1:d0;
+      const int width=i?width1:width0;
+      const int soft=bump((d*cross(a.soft[i],b.soft[i],f)*99)>>16);
+      const int body=bump((d*cross(a.body[i],b.body[i],f))>>8);
+      const int face=cross(a.face[i],b.face[i],f);
+      const int fade=cross(a.fade[i],b.fade[i],f);
+      const int edge=bump((d*337+width*357)>>8);
+      const int line=bump((d*328-width*128)>>8);
+      const int ink=(((body*256+haloQ*soft+54*edge)*face>>8)*fade+32768)>>16;
+      const int glow=((((line*face*seam+pulse*(223*body+82*soft))>>8)+body*thread)*fade+32768)>>16;
+      if(i) {
+        red+=256*(ink+glow);
+        green+=(6+((137*shade)>>8))*ink+220*glow;
+        blue+=(77-((67*shade)>>8))*ink+146*glow;
+      } else {
+        red+=(44-((41*shade)>>8))*ink+197*glow;
+        green+=(18+((234*shade)>>8))*ink+248*glow;
+        blue+=(256-((54*shade)>>8))*ink+256*glow;
+      }
+    }
+    if(a.clap || b.clap) {
+      const int distance=da+db;
+      const int delta=((distance<0?-distance:distance)>>3)-crestQ;
+      const int crest=bump((delta*179)>>8)*cross(a.clap,b.clap,f);
+      red+=crest; green+=(crest*220)>>8; blue+=(crest*146)>>8;
+    }
+    if(!(red|green|blue)) return Ink{};
+    float gain=1.f/65536.f;
+    if(r2>757596) {
+      const float q=(r2-757596)*(1.f/856320.f);
+      gain*=1.f-smooth(q*(1.19f-.19f*q));
+    }
+    return {gain*red,gain*green,gain*blue};
+  }
+};
 static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p,const Env& s) {
   switch(id) {
     case 0: return mandala(x,y,r,p);
@@ -2609,8 +2741,36 @@ static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p,c
     case 2: return lotus(x,y,r,p);
     case 3: return plasma(x,y,r,p);
     case 4: return speaker(x,y,r,p,s.pulse);
-    case modeWeave: return weave(x,y,r,p,s.pulse);
     default: return Ink{}; // wireframe drawn after the background
+  }
+}
+// Keep the temporary strip out of the stack frame used by the 3D renderer.
+static void __attribute__((noinline)) drawRibbons(const Env& s,const Frame& p,const Frame& other,
+                                                 uint8_t second,const Colour& light,float opacity) {
+  Ribbons ribbons;
+  ribbons.prepare(p,s.pulse);
+  const int w=SEG_W,h=SEG_H;
+  const float unit=30.f/float(w<h?w:h);
+  const float ca=unit*p.ca, sa=unit*p.sa;
+  const float x0=-(w-1)*.5f,y0=-(h-1)*.5f;
+  const bool layer=opacity<1.f && second!=mode4D && second!=modeAurora;
+  for(int j=0;j<h;++j) {
+    const float y=y0+j;
+    // Start each scanline in rotated space. No per-pixel trigonometry.
+    int u=int((ca*x0+sa*y)*1024.f),v=int((ca*y-sa*x0)*1024.f);
+    const int du=int(ca*1024.f+(ca>=0.f?.5f:-.5f));
+    const int dv=int(sa*1024.f+(sa>=0.f?.5f:-.5f));
+    for(int i=0;i<w;++i,u+=du,v-=dv) {
+      const bool far=u < -20480 || u>20480 || v < -15360 || v>15360;
+      const int a=far?0:u>>4,b=far?0:v>>4;
+      Ink c=far?Ink{}:ribbons.sampleQ(u,v,a*a+b*b);
+      if(layer) {
+        const float px=(x0+i)*unit,py=y*unit;
+        const Ink base=sampleMode(second,px,py,sqrtf(px*px+py*py),other,s);
+        c=mixInk(base,c,opacity);
+      } else if(opacity<1.f) c=c*opacity;
+      SEGMENT.setPixelColorXY(i,j,(c.r+c.g+c.b)>0.f?light.pixel(c):0u);
+    }
   }
 }
 // Pick the main colour from the composed image once per onset, including
@@ -2779,8 +2939,16 @@ static void render(uint8_t startMode) {
   int w=SEG_W,h=SEG_H;
   float unit=30.f/float(w<h?w:h);
   // Both layers must support point symmetry before we mirror a half frame.
-  bool mirror=s.active!=1 && s.active!=modeWeave &&
-              (f>=1.f || (s.origin!=1 && s.origin!=modeWeave));
+  const float weavePart=(s.active==modeWeave?f:0.f)+(s.origin==modeWeave?1.f-f:0.f);
+  if(weavePart>0.f) {
+    const bool incoming=s.active==modeWeave;
+    drawRibbons(s,incoming?front:back,incoming?back:front,incoming?s.origin:s.active,light,weavePart);
+    if(opacity>0.f) draw4D(s,startMode,opacity,light);
+    kickLight(s);
+    if(sky>0.f) drawAurora(s,sky);
+    return;
+  }
+  const bool mirror=s.active!=1 && (f>=1.f || s.origin!=1);
   for(int iy=0;iy<(mirror?(h+1)/2:h);++iy) {
     int end=(mirror && iy==h-1-iy)?(w+1)/2:w;
     float y=(iy-(h-1)*.5f)*unit;
