@@ -1615,108 +1615,26 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// INFINITY 4D Energy 2.0 - Morph & Ghost
-static void mode_infinity4d(void) {
-  if (!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
-  struct State { float phase, bass, avg, mid, high, morph, from[8], to[8]; uint32_t last, beat; uint8_t shape; bool peak; };
-  if (!SEGENV.allocateData(sizeof(State))) FX_FALLBACK_STATIC;
-  auto *s = reinterpret_cast<State*>(SEGENV.data);
-  static const float shapes[4][8] = {
-    {1,1,1,1,1,1,1,1},
-    {1.15f,.12f,.12f,1.15f,.12f,1.15f,1.15f,.12f},
-    {.25f,1.15f,1.15f,.25f,1.15f,.25f,.25f,1.15f},
-    {.55f,1.2f,.55f,1.2f,1.2f,.55f,1.2f,.55f}
-  };
-  uint32_t now=strip.now;
-  if (SEGENV.call==0) {
-    memset(s,0,sizeof(State)); s->last=now; s->beat=now-1000; s->morph=1;
-    for(int i=0;i<8;i++) s->from[i]=s->to[i]=1;
-  }
-  float dt=min(uint32_t(now-s->last),uint32_t(80))*.001f; s->last=now;
-  um_data_t *audio=nullptr;
-  float bass=0,mid=0,high=0; bool peak=false;
-  if(UsermodManager::getUMData(&audio,USERMOD_ID_AUDIOREACTIVE) && audio) {
-    if(audio->u_data[0]) bass=constrain(*(float*)audio->u_data[0]/255.0f,0.0f,1.0f);
-    if(audio->u_data[2]) {
-      const uint8_t *f=(const uint8_t*)audio->u_data[2];
-      bass=(f[0]+f[1]+f[2])/765.0f;
-      mid=(f[4]+f[5]+f[6]+f[7]+f[8]+f[9])/1530.0f;
-      high=(f[12]+f[13]+f[14]+f[15])/1020.0f;
-    }
-    if(audio->u_data[3]) peak=*(uint8_t*)audio->u_data[3]!=0;
-  }
-  float sensitivity=SEGMENT.intensity/255.0f;
-  bool onset=bass>0.045f+(1-sensitivity)*.10f && bass>s->avg*(1.65f-.5f*sensitivity)+.035f;
-  s->avg+=(bass-s->avg)*min(1.0f,dt*2.5f);
-  s->bass+=(bass-s->bass)*min(1.0f,dt*(bass>s->bass?30.0f:5.0f));
-  s->mid+=(mid-s->mid)*min(1.0f,dt*7.0f);
-  s->high+=(high-s->high)*min(1.0f,dt*8.0f);
-  float duration=.22f+SEGMENT.custom2*.0025f;
-  s->morph=min(1.0f,s->morph+dt/duration);
-  float blend=s->morph*s->morph*(3-2*s->morph);
-  if(SEGMENT.intensity && now-s->beat>=max(uint32_t(350),uint32_t(duration*1000)) && (onset || (peak&&!s->peak&&bass>.04f))) {
-    s->shape=(s->shape+1)%4;
-    for(int i=0;i<8;i++) { s->from[i]+= (s->to[i]-s->from[i])*blend; s->to[i]=shapes[s->shape][i]; }
-    s->morph=0; blend=0; s->beat=now;
-  }
-  s->peak=peak;
-  s->phase+=dt*(.15f+SEGMENT.speed/100.0f);
-  if(s->phase>6283.1853f) s->phase-=6283.1853f;
-  float t=s->phase,ca=cosf(t*.65f),sa=sinf(t*.65f),cb=cosf(t*.43f),sb=sinf(t*.43f);
-  int w=SEG_W,h=SEG_H;
-  SEGMENT.fill(BLACK);
-  float ghost=constrain(s->bass*2.2f,0.0f,1.0f)*SEGMENT.custom1/255.0f;
-  float colorWave=s->mid*float(SEGMENT.custom3)/31.0f;
-  for(int l=2;l>=0;l--) {
-    if(l && ghost<.025f) continue;
-    float size=min(w,h)*.32f*(1+l*ghost*.22f);
-    float px[8],py[8];
-    for(int i=0;i<8;i++) {
-      float d=s->from[i]+(s->to[i]-s->from[i])*blend;
-      float x=(i&1?1:-1)*d,y=(i&2?1:-1)*d,z=(i&4?1:-1)*d;
-      float X=x*ca-z*sa,Z=x*sa+z*ca,Y=y*cb-Z*sb; Z=y*sb+Z*cb;
-      float q=3.6f/(4.8f-Z);
-      px[i]=(w-1)*.5f+X*q*size; py[i]=(h-1)*.5f+Y*q*size;
-    }
-    uint8_t bri=l?uint8_t(ghost*(l==1?105:50)):210;
-    for(int i=0;i<8;i++) for(int j=i+1;j<8;j++) {
-      int e=i^j; if(e!=1&&e!=2&&e!=4) continue;
-      float dx=px[j]-px[i],dy=py[j]-py[i];
-      int n=max(1,int(max(fabsf(dx),fabsf(dy))*2));
-      for(int k=0;k<=n;k++) {
-        float f=float(k)/n; int x=int(px[i]+dx*f+.5f),y=int(py[i]+dy*f+.5f);
-        if(x<0||x>=w||y<0||y>=h) continue;
-        float wave=.5f+.5f*sinf(t*3.0f-float(y)*.35f);
-        uint8_t hue=uint8_t(int(t*12+i*9+colorWave*(65+100*wave)));
-        uint32_t col=SEGMENT.color_from_palette(hue,false,false,0);
-        SEGMENT.setPixelColorXY(x,y,color_fade(col,bri));
-      }
-    }
-    if(!l) for(int i=0;i<8;i++) {
-      int x=int(px[i]+.5f),y=int(py[i]+.5f);
-      if(x>=0&&x<w&&y>=0&&y<h) {
-        uint32_t col=SEGMENT.color_from_palette(uint8_t(int(t*12+i*9)),false,false,0);
-        SEGMENT.setPixelColorXY(x,y,color_blend(color_fade(col,210),RGBW32(255,255,255,0),uint8_t(s->high*160)));
-      }
-    }
-  }
-}
-static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "Infinity 4D Energy 2.0@Rotation,Beat sensitivity,Ghost,Morph time,Vocal color;;!;2v;sx=87,ix=170,c1=200,c2=90,c3=24,pal=11";
-
-// Infinity30 | 3.0 • five sound-reactive matrix modes, one engine per segment.
-// Settings keep the previous slider order. Auto mix uses all five patterns.
+// Infinity30 | 3.3 • seven sound-reactive matrix modes, one engine per segment.
+// Settings keep the previous slider order. Auto mix uses all seven patterns.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
+constexpr uint8_t mode4D=5, modeWeave=6, modeCount=7;
 constexpr float tau = 6.28318530718f;
 struct Wave {
   float radius, velocity, level;
 };
 struct Env {
-  uint32_t last, lastHit, lastSpark, lastChord, lastSnap, lastFlash;
+  uint32_t lastAudio, last, lastHit, lastSpark, lastChord, lastSnap, lastFlash;
   float intervals[3], period;
   float previous, floorLevel, valley, bass, mid, treble, presence, energy;
   float hit, chord, spark, snap, flash, fade, phase, speed, travel, tint, hue;
+  float weight, lead, sheen, visible, returnGlow, voxPhase;
+  float noise, prevPunch, prevClap, prevAir;
+  bool awake, waitingDrop;
   Wave pulse[2];
+  float from[8], morph;
+  uint8_t shape;
   uint8_t active, origin, count, phrase, samples, inputKind;
   bool peak, armed, seen, backwards;
 };
@@ -1738,6 +1656,7 @@ struct Bands {
   float low, body, air, sub, crack;
   uint8_t kind;
   bool peak;
+  float bodyLow, vocal, top, punch;
 };
 static Bands listen() {
   um_data_t *ar=nullptr;
@@ -1745,15 +1664,18 @@ static Bands listen() {
   if(!UsermodManager::getUMData(&ar,USERMOD_ID_AUDIOREACTIVE) || !ar || !ar->u_data) return b;
   if(ar->u_data[2]) {
     const uint8_t *f=reinterpret_cast<const uint8_t*>(ar->u_data[2]);
-    // Five responses from 16 disjoint FFT bins. These are frequency
-    // ranges and transients, not an instrument classifier.
-    b.sub=f[0]/255.f;                                     // diaphragm
-    float kick=(.46f*f[1]+.34f*f[2]+.20f*f[3])/255.f;
-    float peakBin=fmaxf(f[1],fmaxf(f[2],f[3]))/255.f;
-    b.low=.78f*kick+.22f*peakBin;                         // pressure wave
-    b.body=(f[4]+f[5]+f[6]+f[7]+f[8])/1275.f;             // colour flow
-    b.crack=(f[9]+f[10]+f[11]+f[12])/1020.f;              // short accents
-    b.air=(f[13]+f[14]+f[15])/765.f;                      // bright tips
+    // Eight controls on 16 WLED GEQ channels, from bass to treble.
+    // These are spectral cues. Instruments sharing a band can both move it.
+    b.sub=f[0]/255.f;                                     // 0: deep bass, sustained
+    b.low=(.53f*f[1]+.47f*f[2])/255.f;                    // 1-2: kick attack
+    b.bodyLow=(f[3]+f[4])/510.f;                          // 3-4: line thickness
+    b.body=(f[5]+f[6]+f[7])/765.f;                        // 5-7: melody, colour
+    b.vocal=(f[8]+f[9])/510.f;                            // 8-9: travelling highlight
+    b.crack=(.28f*f[10]+.38f*f[11]+.34f*f[12])/255.f;     // 10-12: clap attack
+    b.air=(.35f*f[13]+.65f*f[14])/255.f;                  // 13-14: short glint
+    b.top=f[15]/255.f;                                    // 15: sustained soft halo
+    // Attack detail for a compressed bass line. No beat without low content.
+    b.punch=f[2]/255.f;
     b.kind=2;
   } else if(ar->u_data[0]) {
     float a=*reinterpret_cast<const float*>(ar->u_data[0]);
@@ -1786,26 +1708,86 @@ static void clockHit(Env& s,uint32_t now) {
 }
 static void reset(Env& s,uint8_t id,uint32_t now) {
   s=Env{};
+  s.morph=1.f; s.lastAudio=now-1700u;
   s.period=468.75f; // 128 BPM until two kicks have been heard.
   s.last=now-24u; s.lastHit=now-1800u;
   s.lastSpark=s.lastChord=s.lastSnap=s.lastFlash=now-1100u;
   s.armed=true; s.active=s.origin=id; s.fade=1.f;
 }
-static void advance(Env& s,const Bands& b,uint8_t id,uint32_t now,bool first) {
+// Keep the four original geometries and blend from the current pose on a kick.
+static const float forms[4][8] = {
+  {1,1,1,1,1,1,1,1},
+  {1.15f,.12f,.12f,1.15f,.12f,1.15f,1.15f,.12f},
+  {.25f,1.15f,1.15f,.25f,1.15f,.25f,.25f,1.15f},
+  {.55f,1.2f,.55f,1.2f,1.2f,.55f,1.2f,.55f}
+};
+static inline float vertexScale(const Env& s, int i) {
+  return s.from[i]+(forms[s.shape][i]-s.from[i])*smooth(s.morph);
+}
+static void stepForm(Env& s,bool kicked,float dt,uint8_t id) {
+  if(s.active!=mode4D && (s.fade>=1.f || s.origin!=mode4D)) {
+    s.shape=0; s.morph=1.f; return;
+  }
+  // One transition lasts 32 to 92 percent of the most recent beat period.
+  float duration=.001f*s.period*(.32f+.60f*(id==mode4D?SEGMENT.custom2:90)/255.f);
+  s.morph=sat(s.morph+dt/duration);
+  if(kicked && s.active==mode4D) {
+    for(int i=0;i<8;i++) s.from[i]=vertexScale(s,i);
+    s.shape=(s.shape+1u)&3u;
+    s.morph=0.f;
+  }
+}
+// 4D keeps the legacy Ghost, Morph time and Color slots. The other modes
+// keep Bass, Color and Mix beats. Translate before using a common control.
+static inline float colourControl(uint8_t id) {
+  return id==mode4D ? SEGMENT.custom3*(255.f/31.f) : float(SEGMENT.custom2);
+}
+// Separate opening and closing thresholds keep the LEDs dark between songs.
+// The gap after the last sound is long enough to finish the travelling rings.
+static constexpr uint32_t holdMs=440u, fadeMs=710u;
+static void advance(Env& s,Bands b,uint8_t id,uint32_t now,bool first) {
   const uint32_t gap=now-s.last;
   float dt=fminf(.10f,float(gap)*.001f);
   s.last=now;
   const bool autoMix=SEGMENT.check1;
   const bool autoReverse=SEGMENT.check2;
   const bool accent=SEGMENT.check3;
-  const float colourGain=SEGMENT.custom2/185.f;
+  const float colourGain=colourControl(id)/185.f;
   const float sens=SEGMENT.intensity/255.f;
   const float gate=.122f-.100f*sens;
-  const bool live=b.kind!=0 && (first || (b.kind==s.inputKind && gap<=300u));
-  if(!live) {
+  float levelNow=fmaxf(fmaxf(b.low,.88f*b.sub),fmaxf(.85f*b.bodyLow,.85f*b.body));
+  levelNow=fmaxf(levelNow,fmaxf(fmaxf(.85f*b.vocal,.76f*b.crack),fmaxf(.67f*b.air,.57f*b.top)));
+  // Track only the quiet background. A loud song cannot shift the gate up.
+  if(levelNow<.070f) s.noise=track(s.noise,levelNow,dt,1.3f,.65f);
+  const float openAt=fmaxf(.075f,.036f+s.noise*1.50f);
+  const float closeAt=fmaxf(.049f,.019f+s.noise*1.10f);
+  const bool sound=b.kind && levelNow>=(s.awake?closeAt:openAt);
+  if(sound) {
+    s.awake=true;
+    s.lastAudio=now;
+  } else {
+    uint8_t kind=b.kind;
+    b=Bands{}; b.kind=kind; levelNow=0.f;
+  }
+  const uint32_t quietMs=now-s.lastAudio;
+  if(s.awake && quietMs>=holdMs+fadeMs) {
+    s.awake=false; s.waitingDrop=true;
+    s.seen=false; s.samples=s.phrase=s.count=0;
+    s.pulse[0]=s.pulse[1]=Wave{};
+    s.hit=s.snap=s.spark=s.flash=s.tint=s.returnGlow=0.f;
+    s.period=468.75f; s.speed=0.f;
+  }
+  const float ceiling=s.awake ? 1.f-smooth((float(quietMs)-holdMs)/float(fadeMs)) : 0.f;
+  s.visible=fminf(ceiling,s.visible+dt*20.f);
+  s.returnGlow=track(s.returnGlow,0.f,dt,4.4f,4.4f);
+  const bool stable=first || (b.kind==s.inputKind && gap<=300u);
+  const bool live=sound && stable;
+
+  if(!stable || !b.kind) {
     // Switching sources or resuming after a long pause must not create a hit.
     s.seen=false; s.samples=s.phrase=s.count=0;
     s.valley=s.floorLevel=s.previous=b.low;
+    s.prevPunch=b.punch; s.prevClap=b.crack; s.prevAir=b.air;
     s.armed=false; s.peak=b.peak; s.mid=b.body; s.treble=b.air; s.presence=b.crack;
   }
   s.inputKind=b.kind;
@@ -1823,7 +1805,21 @@ static void advance(Env& s,const Bands& b,uint8_t id,uint32_t now,bool first) {
       || (rise>gate+.045f && b.low>s.floorLevel+.68f*gate)
       || (b.peak && !s.peak && b.low>gate && rise>gate*.38f);
   const uint32_t guard=s.samples>=2 ? uint32_t(fminf(355.f,fmaxf(270.f,s.period*.60f))) : 270u;
-  const bool kicked=live && SEGMENT.intensity && attack && (now-s.lastHit>=guard);
+  const float punchRise=b.punch-s.prevPunch;
+  s.prevPunch=b.punch;
+  const bool compact=s.floorLevel>.46f && b.low>.60f &&
+                       punchRise>gate+(b.low>.995f?.018f:.046f) && rise>.017f && (s.samples<2 || float(now-s.lastHit)>.77f*s.period);
+  const bool strong=s.floorLevel<.51f || b.low>.995f || rise>gate+.165f || b.low>s.floorLevel+.14f;
+  // A low sine can spill into the kick bins. Require some attack detail
+  // when the deepest band dominates and the next octave is nearly empty.
+  const bool rumble=b.kind==2 && b.low<.85f*b.sub && b.punch<.52f*b.sub
+                      && b.bodyLow<.18f*b.sub;
+  // A strong low-mid note may leak into the top of the kick range.
+  // Keep the tonal response while suppressing the spurious travelling pulse.
+  const bool pitched=b.kind==2 && b.bodyLow>.92f*b.punch && b.sub<.18f*b.punch
+                        && b.low<.56f*b.punch;
+  const bool kicked=live && SEGMENT.intensity && !rumble && !pitched && strong && (attack || compact)
+                       && (now-s.lastHit>=guard);
   s.peak=b.peak; s.previous=b.low;
   s.floorLevel=track(s.floorLevel,b.low,dt,2.4f,2.4f);
   s.hit=track(s.hit,0.f,dt,10.f,9.f);
@@ -1831,26 +1827,35 @@ static void advance(Env& s,const Bands& b,uint8_t id,uint32_t now,bool first) {
   s.spark=track(s.spark,0.f,dt,12.f,11.f);
   s.snap=track(s.snap,0.f,dt,10.f,7.5f);
   s.flash=accent ? sat(s.flash-dt*9.5f) : 0.f;
-  // Mid attacks move the colour gradient. Hi-hats put light on the tips.
-  if(live && b.body>s.mid+.069f && now-s.lastChord>=155u) {
+  // Compare rising edges as well as running averages. A held note makes
+  // a soft glow, but cannot retrigger the short accents on every frame.
+  if(live && b.body>s.mid+.069f && b.body>.33f*fmaxf(b.vocal,b.bodyLow) && now-s.lastChord>=155u) {
     s.chord=sat((b.body-s.mid)*4.5f); s.lastChord=now;
   }
-  if(live && b.air>s.treble+.066f && now-s.lastSpark>=92u) {
-    s.spark=sat((b.air-s.treble)*4.f); s.lastSpark=now;
-  }
-  // Reject isolated high-frequency hats in the snare range.
-  bool snapRise=live && b.crack>s.presence+.105f && b.crack>.48f*b.air+.05f
-                       && b.crack>.145f && now-s.lastSnap>=170u;
+  float clapRise=b.crack-s.prevClap;
+  float hatRise=b.air-s.prevAir;
+  s.prevClap=b.crack; s.prevAir=b.air;
+  bool snapRise=live && b.crack>s.presence+.073f && clapRise>.083f &&
+                  b.crack>.121f && (b.crack>.30f*b.air+.03f ||
+                   (clapRise>.17f && b.crack>.18f*b.air+.014f && b.crack>.97f*b.vocal)) &&
+                  (b.air<.70f || clapRise>.16f || b.crack>.77f*b.air) &&
+                  (b.crack>.83f*b.vocal || clapRise>.27f) && now-s.lastSnap>=170u;
   if(snapRise) {
     s.snap=sat((b.crack-s.presence)*3.5f);
     s.lastSnap=now;
+  }
+  if(live && b.air>s.treble+.048f && hatRise>.033f &&
+     (!snapRise || b.air>b.crack*1.28f) && now-s.lastSpark>=84u) {
+    s.spark=sat((b.air-s.treble)*4.f); s.lastSpark=now;
   }
   s.presence=track(s.presence,b.crack,dt,14.f,6.7f);
   s.bass=track(s.bass,b.sub,dt,19.f,6.f);
   s.mid=track(s.mid,b.body,dt,11.f,6.f);
   s.treble=track(s.treble,b.air,dt,20.f,9.f);
-  float levelNow=fmaxf(fmaxf(b.low,.88f*b.sub),
-                       fmaxf(.85f*b.body,fmaxf(.66f*b.crack,.57f*b.air)));
+  s.weight=track(s.weight,b.bodyLow,dt,12.f,5.1f);
+  s.lead=track(s.lead,b.vocal,dt,15.f,6.4f);
+  s.sheen=track(s.sheen,b.top,dt,8.5f,3.8f);
+  s.voxPhase=wrap(s.voxPhase+dt*(6.7f*s.lead+1.15f*s.visible),tau);
   s.energy=track(s.energy,smooth((levelNow-.028f)*4.7f),dt,14.f,2.6f);
   s.fade=sat(s.fade+dt*4.85f);
   if(!autoMix) { s.count=0; s.active=s.origin=id; s.fade=1.f; }
@@ -1860,20 +1865,23 @@ static void advance(Env& s,const Bands& b,uint8_t id,uint32_t now,bool first) {
     if(w.radius>25.f || gap>500u) w=Wave{};
   }
   if(kicked) {
+    // After a real pause the first kick lifts the existing contours only.
+    if(s.waitingDrop) { s.returnGlow=1.f; s.waitingDrop=false; }
     clockHit(s,now);
     s.armed=false; s.hit=1.f;
     s.phrase=(s.phrase+1u)%8u;
     if(!s.phrase && autoReverse) s.backwards=!s.backwards;
     // The two newest waves coast outwards even when the rotor reverses.
     s.pulse[1]=s.pulse[0];
-    float velocity=11900.f/s.period*(.85f+.0017f*SEGMENT.speed);
-    s.pulse[0]=Wave{5.05f,velocity,.66f+.34f*sat(b.low*2.f)};
+    float velocity=12050.f/s.period*(.85f+.0017f*SEGMENT.speed);
+    s.pulse[0]=Wave{4.23f,velocity,.66f+.34f*sat(b.low*2.f)};
     if((s.phrase&3u)==0) s.tint+=1.38f;
-    const uint8_t interval=SEGMENT.custom3 ? SEGMENT.custom3 : 1;
+    const uint8_t interval=id==mode4D?8:(SEGMENT.custom3 ? SEGMENT.custom3 : 1);
     if(autoMix && ++s.count>=interval) {
-      s.count=0; s.origin=s.active; s.active=(s.active+1u)%5u; s.fade=0.f;
+      s.count=0; s.origin=s.active; s.active=(s.active+1u)%modeCount; s.fade=0.f;
     }
   }
+  stepForm(s,kicked,dt,id);
   // No full-panel flash. Optional rim/tip accent on a strong upper-mid
   // attack, or on every fourth kick if that band has gone quiet.
   bool spare=kicked && !(s.phrase&3u) && now-s.lastSnap>1500u;
@@ -1885,14 +1893,19 @@ static void advance(Env& s,const Bands& b,uint8_t id,uint32_t now,bool first) {
   if(s.seen && now-s.lastHit>2250u) { s.seen=false; s.samples=0; }
   float tempo=468.75f/s.period;
   tempo=tempo*(.38f+.62f*tempo);
-  float drive=(.17f+SEGMENT.speed*.0091f)*(.018f+tempo*(.28f*s.energy+
+  float drive=(.17f+SEGMENT.speed*.0091f)*(.018f*s.visible+tempo*(.28f*s.energy+
               recent*(.54f+.36f*s.energy+.49f*s.hit)));
   s.speed=track(s.speed,s.backwards?-drive:drive,dt,6.1f,6.1f);
   s.phase=wrap(s.phase+dt*s.speed,tau*100.f);
   s.travel=wrap(s.travel+dt*(s.mid*3.1f+s.chord*2.7f)*colourGain,tau);
   float hueStep=s.tint*sat(dt*4.5f);
   s.tint-=hueStep;
-  s.hue=wrap(s.hue+hueStep+dt*(.31f*s.bass+.91f*s.mid+.90f*s.chord+.47f*s.spark),tau);
+  float colorRate=.31f*s.bass+.91f*s.mid+.90f*s.chord+.47f*s.spark;
+  if(id==mode4D) {
+    float amount=colourControl(id)/200.f;
+    hueStep*=amount; colorRate*=amount;
+  }
+  s.hue=wrap(s.hue+hueStep+dt*colorRate,tau);
 }
 struct Ink {
   float r,g,b;
@@ -1911,23 +1924,36 @@ struct Colour {
          | (uint32_t(sat(gg*gain)*255.f+.5f)<<8) | uint32_t(sat(bb*gain)*255.f+.5f);
   }
 };
-static Colour lighting(const Env& s) {
-  float v=smooth(SEGMENT.custom2/220.f);
+static Colour lighting(const Env& s,float colorValue) {
+  float v=smooth(colorValue/220.f);
   float h=s.hue+.42f*s.chord+.44f*s.mid-.19f*s.bass;
   float x=(1.f-cosf(h))*(v/3.f), y=sinf(h)*(.57735027f*v);
-  float glow=.33f+.52f*s.energy+.21f*s.hit+.075f*s.bass+.07f*s.chord;
+  float glow=s.visible*(.31f+.52f*s.energy+.21f*s.hit+.075f*s.bass+
+                        .07f*s.chord+.24f*s.returnGlow);
   return {1.f-2.f*x,x-y,x+y,glow};
 }
 struct Frame {
   float ca,sa,open,beat,colour,glint,phase,flow,breath,beamX,beamY,snap,flash;
+  float thick,lead,halo,lx,ly;
 };
-static Frame makeFrame(uint8_t fx,const Env& s) {
+static Frame makeFrame(uint8_t fx,const Env& s,float colorValue) {
   float b=sat((s.bass*1.35f+.20f*s.hit)*(SEGMENT.custom1/180.f));
   float a=s.phase*(fx==1?.36f:(fx==2?-.23f:(fx==4?.93f:.29f)));
   float wave=s.phase*1.2f+s.travel;
-  return {cosf(a),sinf(a),b,s.hit,sat((s.mid*1.7f+s.chord*.65f)*(SEGMENT.custom2/185.f)),
-          sat(1.7f*s.treble+.88f*s.spark),wave,s.phase,sinf(s.phase*1.7f),
-          cosf(wave),sinf(wave),s.snap,s.flash};
+  if(fx==modeWeave) {
+    a=-.64f+s.phase*.24f+.19f*sinf(.72f*s.phase);
+    wave=1.21f*s.phase+s.travel+.12f;
+    b=sat((.95f*s.bass+.07f*s.hit)*(SEGMENT.custom1/185.f));
+  }
+  return {cosf(a),sinf(a),b,s.hit,sat((s.mid*1.7f+s.chord*.65f)*(colorValue/185.f)),
+          sat(.58f*s.treble+1.05f*s.spark),wave,s.phase,sinf(s.phase*1.7f),
+          cosf(wave),sinf(wave),s.snap,s.flash,sat(s.weight*1.35f),sat(1.8f*s.lead),
+          sat(1.25f*s.sheen+.65f*s.returnGlow),cosf(s.voxPhase),sinf(s.voxPhase)};
+}
+// A pair of moving highlights. Using opposite points preserves the symmetry
+// of the matrix effects without drawing extra shapes on the panel.
+static inline float gleam(float u,float v,const Frame& p) {
+  return p.lead*ridge(u*p.ly-v*p.lx,2.38f);
 }
 // Distance to an eight-pointed star, folded into a 45-degree wedge.
 static inline float star(float x,float y,float depth) {
@@ -1943,10 +1969,11 @@ static inline Ink mandala(float x,float y,float r,const Frame &p) {
   float t=sat(.10f+p.colour*(.55f+.45f*sinf(.68f*r-p.phase*2.f)));
   Ink teal=mixInk({.02f,.86f,1.f},{.41f,.08f,1.f},t);
   Ink pink=mixInk({.96f,.03f,.52f},{1.f,.40f,.10f},t);
-  Ink c=teal*(ridge(d-rim,1.48f)+.13f*ridge(d-rim,2.7f));
+  Ink c=teal*(ridge(d-rim,1.34f+.50f*p.thick)+(.10f+.19f*p.halo)*ridge(d-rim,2.70f));
   c=c+pink*(.92f*ridge(inner-(4.35f+1.03f*p.open+.60f*p.beat),1.48f)+.10f*ridge(d-rim+2.55f,1.8f));
   c=c+Ink{.40f,.23f,1.f}*(ridge(r-2.0f-.45f*p.open,1.34f)+.34f*ridge(d-rim-2.5f,1.1f));
   c=c+Ink{1.f,.40f,.045f}*(.77f*p.snap*ridge(inner-7.40f,1.04f));
+  c=c+Ink{1.f,.82f,.42f}*(gleam(u,v,p)*.84f*ridge(inner-(4.35f+1.03f*p.open+.60f*p.beat),1.32f));
   return c+Ink{.72f,.96f,1.f}*(ridge(d-rim,.94f)*smooth((r-rim-1.f)*.55f)*(.26f+.74f*p.glint+.62f*p.flash));
 }
 static inline Ink rings(float x,float y,const Frame &p) {
@@ -1960,14 +1987,16 @@ static inline Ink rings(float x,float y,const Frame &p) {
   float beamR=sat(((offset-u)*k+v*j)/radius);
   Ink ice=mixInk({0.f,.44f,1.f},{.05f,1.f,.74f},sat(.5f+.42f*v/radius+.45f*p.colour));
   Ink sun=mixInk({1.f,.09f,.12f},{1.f,.76f,.04f},sat(.5f-.46f*v/radius+.43f*p.colour));
-  float g=.16f+.28f*p.open;
-  Ink lc=ice*(ridge(l,2.20f)+g*ridge(l+2.95f+.9f*p.open,1.18f));
-  Ink rc=sun*(ridge(h,2.20f)+g*ridge(h+2.95f+.9f*p.open,1.18f));
+  float g=.13f+.28f*p.open+.24f*p.halo;
+  Ink lc=ice*(ridge(l,1.94f+.68f*p.thick)+g*ridge(l+2.95f+.9f*p.open,1.18f));
+  Ink rc=sun*(ridge(h,1.94f+.68f*p.thick)+g*ridge(h+2.95f+.9f*p.open,1.18f));
   Ink white={.85f,.96f,1.f};
   lc=lc+white*(ridge(l,.96f)*beamL*beamL*(.39f+.61f*p.glint+.60f*p.flash));
   rc=rc+white*(ridge(h,.96f)*beamR*beamR*(.39f+.61f*p.glint+.60f*p.flash));
   lc=lc+Ink{1.f,.39f,.08f}*(p.snap*ridge(l+2.42f,1.09f)*beamL);
   rc=rc+Ink{.46f,.14f,1.f}*(p.snap*ridge(h+2.42f,1.09f)*beamR);
+  lc=lc+Ink{1.f,.86f,.45f}*(.95f*gleam(u+offset,v,p)*ridge(l,1.31f));
+  rc=rc+Ink{.49f,.92f,1.f}*(.95f*gleam(offset-u,v,p)*ridge(h,1.31f));
   if(v<0) rc=rc*smooth((fabsf(l)-1.5f)*.71f);
   else lc=lc*smooth((fabsf(h)-1.5f)*.71f);
   return lc+rc;
@@ -1983,7 +2012,7 @@ static inline Ink lotus(float x,float y,float r,const Frame &p) {
   float u=fabsf(x*p.ca+y*p.sa),v=fabsf(y*p.ca-x*p.sa);
   float l=fmaxf(u,.5f*u+.8660254f*v);
   float m=fmaxf(v,.5f*v+.8660254f*u);
-  float width=2.0f+.62f*p.open+.27f*p.breath;
+  float width=1.85f+.62f*p.open+.27f*p.breath+.52f*p.thick;
   float len=11.28f+2.03f*p.open+1.12f*p.beat+.45f*p.breath;
   float pet=petal(l,fminf(v,fabsf(.8660254f*u-.5f*v)),len,width);
   float bud=petal(m,fminf(u,fabsf(.8660254f*v-.5f*u)),len*.65f,1.36f+.22f*p.open);
@@ -1991,7 +2020,9 @@ static inline Ink lotus(float x,float y,float r,const Frame &p) {
   Ink outer=mixInk({.92f,.014f,.28f},{.40f,.04f,1.f},t);
   Ink inner=mixInk({1.f,.67f,.06f},{1.f,.054f,.30f},sat(r*.108f-.10f+.28f*p.colour));
   Ink c=outer*(pet*(1.f-bud))+inner*bud*smooth((r-1.6f)*.48f);
-  c=c+Ink{1.f,.34f,.03f}*(p.snap*ridge(r-7.65f,1.19f)*bud);
+  c=c+Ink{1.f,.34f,.03f}*(p.snap*ridge(r-5.8f,1.45f)*bud);
+  c=c+Ink{1.f,.84f,.38f}*(.93f*gleam(x,y,p)*pet);
+  c=c+outer*(.31f*p.halo*petal(l,fminf(v,fabsf(.8660254f*u-.5f*v)),len+1.05f,width+.96f));
   c=c+Ink{1.f,.78f,.24f}*ridge(r,2.45f+.32f*p.beat);
   c=c+Ink{.85f,.45f,.86f}*(pet*smooth((r-len+3.0f)*.45f)*(.22f+.93f*p.glint+.54f*p.flash));
   return c;
@@ -2006,16 +2037,20 @@ static inline Ink plasma(float x,float y,float r,const Frame &p) {
   float mask=1.f-smooth((r-13.2f)*.15f);
   Ink leaf=mixInk({.02f,.89f,.45f},{.56f,.99f,.02f},sat(.39f+.55f*a+.40f*p.colour));
   Ink blue=mixInk({.26f,.04f,.93f},{.03f,.55f,1.f},sat(.45f+.54f*b+.25f*p.colour));
-  Ink c=leaf*(.84f*ridge(d-.44f,.42f)+.18f*ridge(d-.44f,.84f))+
-        blue*(.82f*ridge(d+.50f,.46f)+.19f*ridge(d+.50f,.82f));
+  Ink c=leaf*(.84f*ridge(d-.44f,.37f+.16f*p.thick)+(.14f+.20f*p.halo)*ridge(d-.44f,.84f))+
+        blue*(.82f*ridge(d+.50f,.40f+.16f*p.thick)+(.15f+.20f*p.halo)*ridge(d+.50f,.82f));
   c=c+Ink{1.f,.28f,.06f}*(.72f*p.snap*ridge(f,.17f));
+  c=c+Ink{.91f,.72f,.42f}*(.85f*gleam(x,y,p)*ridge(d+.5f,.28f));
   return (c+Ink{.68f,.95f,.89f}*(ridge(d-.38f,.135f)*(.19f+.49f*p.glint+.32f*p.flash)))*mask;
 }
 // Techno Sub | moving dust cap, dark rubber surround, indexed rim and two
 // outward-travelling pressure fronts. Distances are in 30x30 matrix pixels.
-static Ink speaker(float x,float y,float r,const Frame &p,const Wave *pulses) {
+static Ink speaker(float x,float y,float radius,const Frame &p,const Wave *pulses) {
   const Ink aqua={.01f,.83f,1.f}, violet={.36f,.045f,1.f}, rose={1.f,.025f,.30f};
   const Ink white={.85f,.97f,1.f};
+  // Scale just the housing by 0.84. Keep full travel to the corners.
+  const float r=radius*(1.f/.84f);
+  x*=1.f/.84f; y*=1.f/.84f;
   const float u=fabsf(x*p.ca+y*p.sa),v=fabsf(y*p.ca-x*p.sa);
   float push=.59f*p.open+.41f*p.beat;
   float cap=1.38f+.94f*push;
@@ -2027,37 +2062,197 @@ static Ink speaker(float x,float y,float r,const Frame &p,const Wave *pulses) {
   // Light stays local to the diaphragm and the rim, including the optional flash.
   Ink c=mixInk(rose,{1.f,.44f,.055f},p.colour)*(.86f*ridge(r,cap+.76f));
   c=c+Ink{1.f,.78f,.50f}*(ridge(r,cap+.11f)*(.23f+.82f*push));
-  c=c+violet*(.10f*ridge(r-2.85f,2.1f)+(.23f+.38f*push)*ridge(r-cone,1.07f));
+  c=c+violet*(.10f*ridge(r-2.85f,2.1f)+(.23f+.38f*push)*ridge(r-cone,1.13f));
   Ink rim=mixInk(aqua,rose,.14f+.53f*p.colour);
-  c=c+rim*((.34f+.52f*blade+.12f*push)*ridge(r-wall,1.05f));
+  c=c+rim*((.34f+.52f*blade+.12f*push)*ridge(r-wall,1.00f+.39f*p.thick));
   c=c+white*(ridge(r-wall,.84f)*(.18f*screw+.68f*p.flash));
-  c=c+violet*((.15f+.26f*push)*ridge(r-wall-.74f,2.56f));
+  c=c+violet*((.11f+.26f*push+.23f*p.halo)*ridge(r-wall-.74f,2.56f));
   // Four rotating segments make the speed and direction visible between kicks.
-  float sweep=ridge(r-(7.04f+.34f*p.open),.94f);
+  float sweep=ridge(r-(7.04f+.34f*p.open),1.04f);
   c=c+mixInk(violet,aqua,blade)*(sweep*split*(.44f+.52f*blade));
   c=c+white*((.14f+.76f*p.glint)*sweep*ridge(fminf(u,v)-1.6f,1.15f));
-  c=c+rim*(.085f*ridge(r-8.6f,4.35f)*(.60f+.40f*p.open));
+  c=c+Ink{1.f,.78f,.32f}*(.94f*gleam(x,y,p)*ridge(r-wall,.98f));
+  c=c+rim*(.053f*ridge(r-8.6f,3.8f)*(.60f+.40f*p.open));
   // A clap lights four separated arcs just outside the speaker.
   float arcs=ridge(r-(9.1f+1.42f*p.snap),1.20f)*smooth((3.92f-fminf(u,v))*.74f);
   c=c+Ink{1.f,.35f,.04f}*(.93f*p.snap*arcs);
-  if(r>5.f) {
-    float outside=smooth((r-5.0f)*.49f);
+  if(radius>4.18f) {
+    float outside=smooth((radius-4.18f)*.63f);
     for(int i=0;i<2;++i) {
       const Wave &w=pulses[i];
       if(w.level<=0.f) continue;
-      float d=r-w.radius;
+      float d=radius-w.radius;
       if(d< -6.f || d>4.5f) continue;
-      float tail=1.f-smooth((w.radius-12.f)*.095f);
+      float tail=1.f-smooth((w.radius-13.5f)*.101f);
       float strength=outside*w.level*tail;
-      Ink front=mixInk(aqua,rose,sat(.13f+.050f*(w.radius-5.f)+.31f*p.colour));
-      float core=ridge(d,1.53f);
-      float halo=ridge(d+.6f,3.98f);
-      float echo=ridge(d+2.97f,1.19f);
-      c=c+(front*(.98f*core+.28f*halo)+violet*((.13f+.45f*p.open)*echo)+
+      Ink front=mixInk(aqua,rose,sat(.13f+.050f*(w.radius-4.23f)+.31f*p.colour));
+      float core=ridge(d,1.35f);
+      float halo=ridge(d+.53f,3.35f);
+      float echo=ridge(d+3.20f,1.03f);
+      c=c+(front*(1.03f*core+(.15f+.14f*p.halo)*halo)+violet*((.13f+.45f*p.open)*echo)+
            white*(.22f+.32f*p.glint)*ridge(d,.82f))*strength;
     }
   }
   return c;
+}
+// Infinity 4D Energy. The projected wireframe uses the same beat, phase,
+// eight responses and direction as the raster effects. No second framebuffer.
+static void draw4D(const Env& s, uint8_t startMode, float opacity, const Colour &light) {
+  const int w=SEG_W, h=SEG_H;
+  const float cx=(w-1)*.5f,cy=(h-1)*.5f;
+  const float a=s.phase*.65f+.45f, b=s.phase*.43f+.32f;
+  const float ca=cosf(a),sa=sinf(a),cb=cosf(b),sb=sinf(b);
+  const float ghost=sat(2.2f*s.bass)*(SEGMENT.custom1/255.f);
+  const float chroma=colourControl(startMode)/255.f;
+  const float voice=sat(s.mid*1.6f+.66f*s.chord)*chroma;
+  const float sparkle=sat(.58f*s.treble+1.05f*s.spark);
+  const float gain=opacity*light.gain;
+  const float thickness=sat(s.weight*1.35f);
+  const float aura=sat(1.25f*s.sheen+.65f*s.returnGlow);
+  struct Corner { float x,y; Ink ink; };
+  Corner pts[8];
+  float limit=1.f;
+  for(int i=0;i<8;i++) {
+    float d=vertexScale(s,i);
+    float x=(i&1?d:-d), y=(i&2?d:-d), z=(i&4?d:-d);
+    float X=x*ca-z*sa,Z=x*sa+z*ca,Y=y*cb-Z*sb;
+    Z=y*sb+Z*cb;
+    float q=3.6f/(4.8f-Z);
+    float band=.5f+.5f*sinf(s.travel-s.phase*1.8f+Y*2.35f);
+    Ink ink;
+    if(startMode==mode4D) {
+      // Preserve the WLED palette selected for the original effect.
+      float angle=s.hue+chroma*(.42f*s.chord+.44f*s.mid-.19f*s.bass);
+      float hue=132.f+float(i)*12.f+angle*(256.f/tau)+voice*(38.f+76.f*band);
+      uint32_t col=SEGMENT.color_from_palette(uint8_t(int(hue)),false,false,0);
+      ink={((col>>16)&255u)/255.f,((col>>8)&255u)/255.f,(col&255u)/255.f};
+    } else {
+      float cycle=.5f+.5f*cosf(s.hue+i*.93f+voice*(.6f+2.35f*band));
+      ink=mixInk({.045f,.84f,1.f},{1.f,.04f,.46f},cycle);
+    }
+    float sweep=.5f+.5f*cosf(s.voxPhase-i*(tau/8.f));
+    ink=ink+Ink{1.f,.77f,.41f}*(sweep*sweep*sweep*sat(1.8f*s.lead));
+    pts[i]={X*q,Y*q,ink*(.87f+.13f*Z)};
+    limit=fmaxf(limit,fmaxf(fabsf(X*q),fabsf(Y*q)));
+  }
+  float side=float(w<h?w:h);
+  float size=fminf(side*(.305f+.020f*s.hit),(.5f*side-.65f)/limit);
+  // Two neighbours along the short axis give a smooth line even at 30x30.
+  // Max blending keeps the outline crisp where dim copies meet the figure.
+  auto plot=[&](int x,int y,Ink c,float intensity) {
+    if(x<0 || y<0 || x>=w || y>=h || intensity<=.001f) return;
+    uint32_t old=SEGMENT.getPixelColorXY(x,y);
+    uint32_t red=uint32_t(sat(c.r*intensity)*255.f+.5f);
+    uint32_t green=uint32_t(sat(c.g*intensity)*255.f+.5f);
+    uint32_t blue=uint32_t(sat(c.b*intensity)*255.f+.5f);
+    uint32_t r0=(old>>16)&255u,g0=(old>>8)&255u,b0=old&255u;
+    uint32_t rgb=((red>r0?red:r0)<<16)|((green>g0?green:g0)<<8)|(blue>b0?blue:b0);
+    if(rgb!=old) SEGMENT.setPixelColorXY(x,y,rgb);
+  };
+  auto dot=[&](float x,float y,Ink c,float level) {
+    int u=int(floorf(x)), v=int(floorf(y));
+    float fx=x-u,fy=y-v;
+    plot(u,v,c,level*(1.f-fx)*(1.f-fy));
+    plot(u+1,v,c,level*fx*(1.f-fy));
+    plot(u,v+1,c,level*(1.f-fx)*fy);
+    plot(u+1,v+1,c,level*fx*fy);
+  };
+  for(int layer=2;layer>=0;--layer) {
+    if(layer && ghost<.025f) continue;
+    const float scale=size*(1.f+layer*ghost*.22f);
+    const float level=gain*(layer?ghost*(layer==1?.44f:.22f):1.07f);
+    for(int i=0;i<8;i++) {
+      const Corner &p=pts[i];
+      float x0=cx+p.x*scale, y0=cy+p.y*scale;
+      for(int axis=1;axis<=4;axis*=2) {
+        if(i&axis) continue;
+        const Corner &q=pts[i|axis];
+        float dx=(q.x-p.x)*scale,dy=(q.y-p.y)*scale;
+        bool vertical=fabsf(dy)>fabsf(dx);
+        float start=vertical?y0:x0, span=vertical?dy:dx;
+        if(fabsf(span)<.01f) continue;
+        float cross=vertical?x0:y0, delta=vertical?dx:dy;
+        int first=int(ceilf(start+(span<0?span:0.f)));
+        int last=int(floorf(start+(span<0?0.f:span)));
+        float inv=1.f/span;
+        float accent=layer?0.f:s.snap*(axis==4?.87f:.24f);
+        for(int k=first;k<=last;k++) {
+          float t=(k-start)*inv;
+          float y=cross+t*delta;
+          int j=int(floorf(y));
+          float f=y-j;
+          Ink color=mixInk(p.ink,q.ink,t)+Ink{1.f,.45f,.13f}*accent;
+          float width=layer?0.f:.40f*thickness;
+          plot(vertical?j:k,vertical?k:j,color,level*sat(1.f-f+width));
+          plot(vertical?j+1:k,vertical?k:j+1,color,level*sat(f+width));
+          if(!layer && aura>.018f) {
+            float glow=.24f*aura*level;
+            plot(vertical?j-1:k,vertical?k:j-1,color,glow*(1.f-f));
+            plot(vertical?j+2:k,vertical?k:j+2,color,glow*f);
+          }
+        }
+      }
+      Ink tip=p.ink;
+      if(!layer) tip=tip+Ink{.80f,.95f,1.f}*(.18f+.91f*sparkle+.70f*s.flash);
+      dot(x0,y0,tip,level*(layer?1.f:1.55f));
+    }
+  }
+}
+// Pulse Weave. Two projected helical ribbons with alternating occlusion.
+// All lengths below refer to the 30x30 design grid, scaled by render().
+static inline Ink weave(float x,float y,float r,const Frame &p,const Wave *pulses) {
+  const float u=x*p.ca+y*p.sa, v=y*p.ca-x*p.sa;
+  const float au=fabsf(u);
+  if(au>19.6f || fabsf(v)>13.9f) return Ink{};
+  const float k=.247f+.040f*p.breath+.021f*p.colour;
+  const float theta=k*u+p.phase;
+  const float sn=sinf(theta),cs=cosf(theta);
+  // A slow bend in the axis follows the music, independently of the twist.
+  const float bend=.157f*u+.57f*p.beamY;
+  const float bow=1.45f+1.32f*p.lead;
+  const float spine=bow*sinf(bend);
+  const float slope=.157f*bow*cosf(bend);
+  float surge=0.f;
+  for(unsigned i=0;i<2;++i) {
+    const Wave &w=pulses[i];
+    if(w.level<=0.f) continue;
+    // The beat leaves the centre in both directions. The tail follows it.
+    float d=au-(w.radius-4.23f)*1.44f;
+    surge+=w.level*(ridge(d,2.38f)+.36f*ridge(d+2.25f,3.8f));
+  }
+  const float amplitude=4.31f+2.85f*p.open+.88f*p.beat+.42f*surge;
+  const float lateral=amplitude*sn;
+  const float deriv=amplitude*k*cs;
+  const float depth=.5f+.5f*cs;
+  const float crossing=ridge(sn,.46f);
+  const float gradient=sat(.5f+.40f*sn*p.lx+.24f*cs*p.ly+.14f*p.colour);
+  const Ink cool=mixInk({.17f,.07f,1.f},{.01f,.98f,.79f},gradient);
+  const Ink warm=mixInk({1.f,.025f,.30f},{1.f,.56f,.038f},gradient);
+  const Ink ice={.77f,.97f,1.f}, gold={1.f,.86f,.57f};
+  const float halfWidth=1.28f+.47f*p.thick+.20f*surge;
+  auto strand=[&](float offset,float tangent,float z,Ink pigment,Ink shine) {
+    // Dividing by the projected slope keeps the ribbon width uniform on bends.
+    const float d=offset/sqrtf(1.f+tangent*tangent);
+    float width=halfWidth*(.83f+.29f*z);
+    float body=ridge(d,width);
+    float soft=ridge(d,width+1.79f);
+    float seam=ridge(d-.39f*width,.78f);
+    float rim=ridge(d+1.06f*width,.76f);
+    float gleam=sat((.5f+.5f*(cs*p.lx+sn*p.ly))*(.34f+1.40f*p.lead));
+    float face=.50f+.48f*z;
+    Ink ink=pigment*((body+.16f*soft+.24f*p.halo*soft+.21f*rim)*face);
+    ink=ink+shine*(seam*face*(.26f+.52f*gleam)+surge*(.87f*body+.32f*soft));
+    ink=ink+shine*(body*crossing*(.95f*p.glint+.65f*p.flash));
+    // The farther ribbon recedes into a shadow at each crossing.
+    ink=ink*(1.f-.96f*smooth((.5f-z)*3.f)*ridge(sn,.62f));
+    return ink;
+  };
+  Ink light=strand(v-spine-lateral,slope+deriv,depth,cool,ice)
+           +strand(v-spine+lateral,slope-deriv,1.f-depth,warm,gold);
+  // A clap traces both outer crests for a fraction of a beat.
+  float crest=ridge(cs,.59f)*ridge(fabsf(v-spine)-amplitude-1.6f,1.43f);
+  light=light+gold*(p.snap*.95f*crest);
+  return light*(1.f-smooth((r-13.6f)*.16f));
 }
 static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p,const Env& s) {
   switch(id) {
@@ -2065,7 +2260,9 @@ static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p,c
     case 1: return rings(x,y,p);
     case 2: return lotus(x,y,r,p);
     case 3: return plasma(x,y,r,p);
-    default: return speaker(x,y,r,p,s.pulse);
+    case 4: return speaker(x,y,r,p,s.pulse);
+    case modeWeave: return weave(x,y,r,p,s.pulse);
+    default: return Ink{}; // wireframe drawn after the background
   }
 }
 static void render(uint8_t startMode) {
@@ -2076,14 +2273,23 @@ static void render(uint8_t startMode) {
   const bool first=SEGENV.call==0;
   if(first) reset(s,startMode,now);
   advance(s,listen(),startMode,now,first);
-  const Frame front=makeFrame(s.active,s);
+  if(s.visible<=0.f) { SEGMENT.fill(BLACK); return; }
   const float f=smooth(s.fade);
-  const Frame back=f<1.f ? makeFrame(s.origin,s) : front;
-  const Colour light=lighting(s);
+  const float opacity=(s.active==mode4D?f:0.f)+(s.origin==mode4D?1.f-f:0.f);
+  const float colorValue=colourControl(startMode);
+  const Colour light=lighting(s,colorValue);
+  if(opacity>=1.f) {
+    SEGMENT.fill(BLACK);
+    draw4D(s,startMode,1.f,light);
+    return;
+  }
+  const Frame front=makeFrame(s.active,s,colorValue);
+  const Frame back=f<1.f ? makeFrame(s.origin,s,colorValue) : front;
   int w=SEG_W,h=SEG_H;
   float unit=30.f/float(w<h?w:h);
-  // Only the two interlocking rings have asymmetric colours.
-  bool mirror=(s.active!=1 && (f>=1.f || s.origin!=1));
+  // Both layers must support point symmetry before we mirror a half frame.
+  bool mirror=s.active!=1 && s.active!=modeWeave &&
+              (f>=1.f || (s.origin!=1 && s.origin!=modeWeave));
   for(int iy=0;iy<(mirror?(h+1)/2:h);++iy) {
     int end=(mirror && iy==h-1-iy)?(w+1)/2:w;
     float y=(iy-(h-1)*.5f)*unit;
@@ -2098,19 +2304,24 @@ static void render(uint8_t startMode) {
         SEGMENT.setPixelColorXY(w-1-ix,h-1-iy,rgb);
     }
   }
+  if(opacity>0.f) draw4D(s,startMode,opacity,light);
 }
 } // namespace Infinity30
+static void mode_infinity4d()  { Infinity30::render(Infinity30::mode4D); }
+static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "Infinity 4D Energy 3.2@!,Beat,Ghost,Morph,Hue,Mix 8,Auto rev,Flash;;!;2f;sx=87,ix=170,c1=200,c2=90,c3=24,pal=11,o1=0,o2=1,o3=0";
 static void mode_i30_mandala() { Infinity30::render(0); }
 static void mode_i30_rings()   { Infinity30::render(1); }
 static void mode_i30_lotus()   { Infinity30::render(2); }
 static void mode_i30_plasma()  { Infinity30::render(3); }
 static void mode_i30_sub()     { Infinity30::render(4); }
+static void mode_i30_weave()   { Infinity30::render(Infinity30::modeWeave); }
 #define I30_CONTROLS "@Speed,Beat,Bass,Color,Mix beats,Auto mix,Auto reverse,Flash;;;2f;sx=98,ix=170,c1=185,c2=200,c3=8,o1=0,o2=1,o3=0"
 static const char i30_mandala_name[] PROGMEM = "Neon Mandala" I30_CONTROLS;
 static const char i30_rings_name[]   PROGMEM = "Infinity Rings" I30_CONTROLS;
 static const char i30_lotus_name[]   PROGMEM = "Digital Lotus" I30_CONTROLS;
 static const char i30_plasma_name[]  PROGMEM = "Plasma Symmetry" I30_CONTROLS;
 static const char i30_sub_name[]     PROGMEM = "Techno Sub" I30_CONTROLS;
+static const char i30_weave_name[]   PROGMEM = "Pulse Weave" I30_CONTROLS;
 #undef I30_CONTROLS
 
 /////////////////////
@@ -2142,6 +2353,7 @@ class UserFxUsermod : public Usermod {
     strip.addEffect(255, &mode_i30_lotus, i30_lotus_name);
     strip.addEffect(255, &mode_i30_plasma, i30_plasma_name);
     strip.addEffect(255, &mode_i30_sub, i30_sub_name);
+    strip.addEffect(255, &mode_i30_weave, i30_weave_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
