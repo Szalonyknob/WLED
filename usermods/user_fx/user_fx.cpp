@@ -1615,11 +1615,11 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 4.4 PL. All ten effects share one music engine.
+// Infinity30 | 4.6 PL. All eleven effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
-constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeCount=10;
+constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeDisco=10, modeCount=11;
 constexpr float tau = 6.28318530718f;
 struct Wave {
   float radius, velocity, level;
@@ -1638,14 +1638,19 @@ struct Env {
   float weight, lead, sheen, visible, returnGlow, voxPhase;
   float noise, prevPunch, prevClap, prevAir;
   float impactMean, zoomPeak, zoom, clapEdge;
-  bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1;
+  bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1, shapeTarget:1;
 
-  uint8_t facet, shapeTarget;
+  uint8_t facet, conePeak, coneFloor;
   Wave pulse[2];
   float support, depth, emphasis, foundation;
-  bool hasMusic, mixReady, turnReady;
-  uint8_t active, origin, samples, inputKind;
+  bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1;
+  // 11 scenes, 6 intervals and 3 input types. Keep the 320-byte budget.
+  uint8_t active:4, origin:4;
+  uint8_t samples:3, inputKind:2;
   uint8_t binHistory[16];
+  uint8_t strobePower; // master enabled, scaled to 1..255
+  uint16_t strobeHold; // minimum time to next sharp attack, in ms
+  uint16_t coneAge; // ms since last speaker stroke, independent of the tempo clock
   float bottom; // short trough of the lowest two FFT bands
 };
 static inline __attribute__((always_inline)) float sat(float x) { return x < 0.f ? 0.f : (x>1.f ? 1.f : x); }
@@ -1802,10 +1807,11 @@ static void reset(Env& s,uint8_t id,uint32_t now) {
   forgetTempo(s);
   s.last=now-24u; s.lastHit=now-1800u;
   s.lastSpark=s.lastChord=s.lastSnap=now-1100u;
+  s.coneAge=1000u;
   s.armed=true; s.active=s.origin=id; s.fade=1.f;
 }
 // Fixed values reproduce the original 30 x 30 defaults even when an old
-// preset supplies hidden sx/c1/c2/c3 values. The user adjusts ix only.
+// preset supplies hidden slider values. Only four modes read c3.
 static inline float motionScale(uint8_t id) { return id==mode4D ? 87.f : 98.f; }
 static inline float colourControl(uint8_t id) {
   return id==mode4D ? 24.f*(255.f/31.f) : 200.f;
@@ -1874,7 +1880,9 @@ static uint8_t selectScene(const Env& s,const Bands& b,const Details& rise) {
     // Syncopated low mids and a bright attack favour the spiral.
     1.26f*fminf(b.bodyLow,b.air)+.44f*fminf(rise.lowNote,rise.hat)+.14f*b.crack,
     // A broad bright snare entering with the kick opens the storm.
-    1.38f*fminf(b.crack,b.top)+.44f*fminf(rise.clap,rise.hiss)+.13f*b.low
+    1.38f*fminf(b.crack,b.top)+.44f*fminf(rise.clap,rise.hiss)+.13f*b.low,
+    // A bright melody over high percussion picks the mirror ball.
+    1.33f*fminf(b.vocal,b.air)*(1.f-.8f*b.body)+.32f*fminf(rise.voice,rise.hat)
   };
   uint8_t best=s.active;
   float high=.10f;
@@ -1883,7 +1891,7 @@ static uint8_t selectScene(const Env& s,const Bands& b,const Details& rise) {
   }
   return best;
 }
-// Sound-driven attack, sustain and release for all ten modes. A steady bass
+// Sound-driven attack, sustain and release for all eleven modes. A steady bass
 // bed can hold a shape open but cannot start one. Only the leading edge of
 // an accented kick (including a slightly late clap) may change a scene.
 static void musicalMotion(Env& s,const Bands& b,const Details& rise,uint8_t id,float dt,
@@ -1993,6 +2001,9 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
 // Separate opening and closing thresholds keep the LEDs dark between songs.
 // The gap after the last sound is long enough to finish the travelling rings.
 static constexpr uint32_t holdMs=440u, fadeMs=710u;
+static inline bool hasStrobe(uint8_t fx) {
+  return fx==4 || fx==modeHypno || fx==modeStorm || fx==modeDisco;
+}
 static void advance(Env& s,Bands b,uint8_t id,uint32_t now,bool first) {
   const uint32_t gap=now-s.last;
   float dt=fminf(.10f,float(gap)*.001f);
@@ -2210,8 +2221,48 @@ static void advance(Env& s,Bands b,uint8_t id,uint32_t now,bool first) {
          (bright && drive<room*.79f && punchRise<.15f && s.lowBed>.33f)) drum=accept=false;
     }
   }
+  // Speaker rolls are gestures, not tempo samples. Accept another stroke
+  // only after a real dip in the low end followed by a fresh broadband attack.
+  const bool speakerOn=(autoMix ? s.active : id)==4;
+  bool newStroke=false, sameStroke=false;
+  if(!speakerOn || !stable || !s.awake || !s.seen || b.kind!=2 || !SEGMENT.intensity) {
+    s.coneAge=1000u; s.quick=s.tandem=s.warmFront=false;
+  } else {
+    s.coneAge=gap>=1000u-s.coneAge ? 1000u : uint16_t(s.coneAge+gap);
+    if(s.coneAge<=375u) {
+      const uint8_t v=uint8_t(root*255.f+.5f);
+      if(s.coneAge>=48u && v<s.coneFloor) s.coneFloor=v;
+      const bool released=s.coneFloor+14u<s.conePeak && 10u*s.coneFloor<7u*s.conePeak;
+      // Do not count the tail of a recovered stroke as another full beat.
+      sameStroke=s.quick && (s.coneAge<124u || (s.coneAge<228u && !released));
+      if(live && released && s.coneAge>=124u && !rumble) {
+        const float need=.064f+gate+.090f*s.lowBed;
+        const bool lowRise=subUp>.59f*gate && bassUp>.50f*gate;
+        const bool full=(b.sub>.085f && b.bins[1]>26 && b.low>1.46f*gate &&
+                         b.sub>.29f*b.bodyLow && b.sub>.23f*b.punch);
+        const bool attackLow=delta>.54f*need && climb>need &&
+                             root>fmaxf(.14f,.89f*s.lowBed);
+        const bool clear=v>(1.84f-.22f*sens)*s.coneFloor &&
+                         (b.bins[2]>.90f*b.bins[1] || delta>.31f);
+        const bool accentRise=edgeUp>.09f || subUp>.75f*need ||
+                          (b.punch>.43f && bassUp>need);
+        // A microphone that rolls off the sub band can still show a clear
+        // attack in both neighbouring bins. Require the previous low end to
+        // have drained and a simultaneous change in all three bands.
+        const bool thin=(s.coneFloor<40u && s.conePeak>40u && b.sub>.09f &&
+                         subUp>.75f*need && bassUp>need && punchRise>need &&
+                         b.bins[1]>45 && b.bins[2]>57 && b.sub>.19f*b.bodyLow &&
+                         root>.84f*s.lowBed && b.low>.61f*b.bodyLow && !pitched);
+        newStroke=thin || (full && lowRise && attackLow && clear && accentRise &&
+                           (!pitched || (subUp>need && bassUp>need)));
+      }
+      if(v>s.conePeak && s.coneAge<124u) { s.conePeak=v; s.coneFloor=v; }
+    }
+  }
   const bool kicked=live && SEGMENT.intensity && now-s.lastHit>=guard &&
+                    !sameStroke &&
                     (drum || (!rumble && !pitched && accept));
+  const bool followUp=!kicked && newStroke;
   s.peak=b.peak; s.previous=b.low;
   s.floorLevel=track(s.floorLevel,b.low,dt,2.4f,2.4f);
   s.hit=track(s.hit,0.f,dt,10.f,9.f);
@@ -2267,15 +2318,47 @@ static void advance(Env& s,Bands b,uint8_t id,uint32_t now,bool first) {
     if(s.waitingDrop) { s.returnGlow=s.zoomPeak; s.waitingDrop=false; }
     clockHit(s,now);
     s.armed=false; s.hit=1.f;
-    // The two newest waves coast outwards even when the rotor reverses.
+  }
+  if(kicked || followUp) {
+    // A close pair keeps both fronts. The previous wave moves away even
+    // when the second onset lands before the BPM detector is ready.
+    s.tandem=speakerOn && s.coneAge<=375u && s.pulse[0].level>0.f;
+    s.warmFront=s.tandem && !s.warmFront;
+    s.quick=followUp; s.coneAge=0;
+    s.conePeak=s.coneFloor=uint8_t(root*255.f+.5f);
     s.pulse[1]=s.pulse[0];
     float velocity=12050.f/s.period*(.85f+.0017f*motionScale(id));
-    s.pulse[0]=Wave{4.23f,velocity,.56f+.21f*sat(b.low*2.f)+.23f*s.zoomPeak};
+    float waveGain=.56f+.21f*sat(b.low*2.f)+.23f*s.zoomPeak;
+    if(s.tandem) {
+      s.pulse[1].velocity=fmaxf(23.f,s.pulse[1].velocity);
+      velocity=fminf(s.pulse[1].velocity,fmaxf(23.f,velocity));
+      waveGain=fmaxf(waveGain,.74f+.22f*sat(root+.52f*climb));
+    }
+    s.pulse[0]=Wave{4.23f,velocity,waveGain};
   }
   musicalMotion(s,b,detail,id,dt,kicked,snapRise,returning);
-  // The actual detected attack starts both the gesture and the light.
-  // Without a fresh attack this envelope can only decay. No clap retrigger.
-  if(kicked) s.flash=accent ? 1.f : 0.f;
+  // c3 is a 5-bit slider. Preserve the regular envelope at the old defaults
+  // (8 or 16). The Błysk checkbox is the master. Never read a hidden c3,
+  // nor send a strobe into a gentle scene during a mixed transition.
+  const uint8_t power=accent && hasStrobe(id) && hasStrobe(s.active) &&
+                      (s.fade>=1.f || hasStrobe(s.origin)) && SEGMENT.custom3>=19 ?
+                      uint8_t(63+16*(SEGMENT.custom3-19)) : 0;
+  s.strobeHold=(gap>=s.strobeHold) ? 0u : uint16_t(s.strobeHold-gap);
+  if(bool(power)!=bool(s.strobePower)) s.flash=0.f;
+  s.strobePower=power;
+  if(power) {
+    // One sharp accent per real low-end attack, no free-running oscillator.
+    // The delay only vetoes events, it never schedules a replacement.
+    if(kicked) {
+      const bool strong=s.zoomPeak>.39f || (b.low>.29f && fmaxf(rise,punchRise)>.125f)
+                         || (b.low>.17f && rise>.18f);
+      s.flash=0.f;
+      if(!s.strobeHold && strong) {
+        s.flash=power*(1.f/255.f);
+        s.strobeHold=520;
+      }
+    } else if(!live || !s.seen || now-s.lastHit>=58u) s.flash=0.f;
+  } else if(kicked) s.flash=accent ? 1.f : 0.f;
   else if(!accent || !s.seen || !b.kind) s.flash=0.f;
   else if(s.flash>0.f) {
     const float age=sat(float(now-s.lastHit)/flashMs(s));
@@ -2327,13 +2410,13 @@ struct Colour {
 // lightning strike or pressure wave on the very hit which selected it.
 // Keep the original eligibility and holdoff in musicalMotion().
 static inline float sceneBlend(const Env& s) {
-  if(s.fade<1.f && s.origin!=s.active && (s.active==4 || s.active==modeStorm))
+  if(s.fade<1.f && s.origin!=s.active && (s.active==4 || s.active==modeStorm || s.active==modeDisco))
     return .44f+.56f*smooth(1.63f*s.fade);
   return smooth(s.fade);
 }
 // Blend the two response profiles along with the actual scene transition.
 static inline float accentAmount(const Env& s) {
-  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f};
+  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f};
   const float before=weight[s.origin];
   return before+(weight[s.active]-before)*sceneBlend(s);
 }
@@ -2494,6 +2577,13 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
     // All parts share a single centre and a Euclidean distance in LED units.
     p.spin=sat(.71f*e.low+.52f*s.bass);
     p.bend=.96f+.06f*e.voice+.04f*e.air;
+    if(s.tandem) {
+      // A quick mechanical stroke. No extra white overlay or brightness pulse.
+      const float stroke=1.f-smooth(float(s.coneAge)*(1.f/129.f));
+      p.hit=stroke;
+      p.zoom=fmaxf(p.zoom*.35f,.86f*stroke);
+      p.warp=s.warmFront ? 1.f : -1.f;
+    }
     for(int i=0;i<2;++i) {
       const Wave& w=s.pulse[i];
       if(w.level<=0.f) continue;
@@ -2501,9 +2591,9 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
       // Let the first ring reach the edges before its reflection dissolves.
       const float decay=1.f-smooth((reach-8.6f)*.091f);
       const float mass=sat(.35f*p.spin+1.50f*(w.level-.58f));
-      const float echo=i==1 ? .33f*(1.f-.76f*s.hit) : 1.f;
-      p.wake[i]=WaterFront{7.27f+reach*1.017f,w.level*decay*echo,
-                           mass,1.f/(1.04f+.25f*mass)};
+      const float echo=i==1 ? (s.tandem ? .79f : .33f*(1.f-.76f*s.hit)) : 1.f;
+      const float invWidth=s.tandem ? 1.f/(.87f+.15f*mass) : 1.f/(1.04f+.25f*mass);
+      p.wake[i]=WaterFront{7.27f+reach*1.017f,w.level*decay*echo,mass,invWidth};
     }
     return p;
   }
@@ -2646,12 +2736,14 @@ static inline Ink speakerWater(float radius,const Frame &p,Ink cone) {
     const float lip=ridge(d*w.invWidth,1.f);
     const float face=ridge(d+.40f,2.14f);
     const float trough=ridge(d+2.10f,1.76f);
-    const float second=ridge(d+4.18f,1.26f);
+    // Reduce reflected ripples that would sit directly on the next front.
+    const float second=ridge(d+4.18f,1.26f)*(i && p.warp!=0.f ? .19f : 1.f);
     const float third=ridge(d+7.82f,1.44f);
     const float reflection=ridge(d+4.54f,2.11f);
     cone=cone*(1.f-sat(strength*(.93f*trough+.65f*face+.41f*reflection)));
     Ink c=deep*(.24f*ridge(d-1.10f,2.f)+.17f*reflection);
-    c=c+crest*((.87f+.25f*w.mass)*lip+.33f*face);
+    const Ink edge=((p.warp>0.f && !i) || (p.warp<0.f && i)) ? Ink{1.f,.43f,.035f} : crest;
+    c=c+edge*((.87f+.25f*w.mass)*lip+.33f*face);
     c=c+back*((.52f+.20f*w.mass)*second+.12f*w.mass*third+.16f*reflection);
     c=c+sky*((.30f+.16f*w.mass+.12f*p.glint)*ridge(d-.22f,.84f)
              +.15f*ridge(d+3.98f,.79f)+.042f*third);
@@ -3078,7 +3170,7 @@ static void __attribute__((noinline)) drawRibbons(const Env& s,const Frame& p,co
   const float unit=30.f/float(w<h?w:h);
   const float ca=unit*p.ca, sa=unit*p.sa;
   const float x0=-(w-1)*.5f,y0=-(h-1)*.5f;
-  const bool layer=opacity<1.f && second!=mode4D && second!=modeAurora && second!=modeStorm;
+  const bool layer=opacity<1.f && second!=mode4D && second!=modeAurora && second!=modeStorm && second!=modeDisco;
   for(int j=0;j<h;++j) {
     const float y=y0+j;
     // Start each scanline in rotated space. No per-pixel trigonometry.
@@ -3132,7 +3224,15 @@ static uint32_t dominantColour(int w,int h,const uint32_t* pixels,unsigned copie
 }
 struct KickColour {
   float mix,red,green,blue,gain;
+  bool sharp;
   void prepare(Env& s,int w,int h,const uint32_t* pixels,unsigned copies) {
+    sharp=s.strobePower!=0;
+    if(sharp) {
+      // Only illuminate existing contours. Leave the dark gaps untouched.
+      gain=s.flash;
+      mix=red=green=blue=0.f;
+      return;
+    }
     if(s.last==s.lastHit) s.kickRGB=dominantColour(w,h,pixels,copies);
     mix=s.kickRGB ? .68f : 0.f;
     red=((s.kickRGB>>16)&255u)*(mix/255.f);
@@ -3144,6 +3244,14 @@ struct KickColour {
     if(!rgb) return 0;
     const int r=(rgb>>16)&255u,g=(rgb>>8)&255u,b=rgb&255u;
     const int peak=r>g ? (r>b?r:b) : (g>b?g:b);
+    if(sharp) {
+      if(peak<=42) return rgb;
+      const float foil=gain*smooth((peak-42)*(1.f/78.f));
+      const uint32_t rr=r+uint32_t((255-r)*(.88f*foil)+.5f);
+      const uint32_t gg=g+uint32_t((255-g)*(.96f*foil)+.5f);
+      const uint32_t bb=b+uint32_t((255-b)*foil+.5f);
+      return (rgb&0xff000000u)|(rr<<16)|(gg<<8)|bb;
+    }
     if(!peak || peak==255) return rgb;
     const float lift=gain*(255-peak)*sat(float(peak)*(1.f/62.f));
     const float native=1.f+(1.f-mix)*lift/float(peak);
@@ -3278,7 +3386,8 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
   const float electric=sat(s.spark+.72f*s.snap+.28f*e.air);
   const float flash=s.flash;
   const float cut=sat(.49f*s.hit+.39f*flash+.43f*s.zoom);
-  const float bolt=SEGMENT.check3 ? flash*(.87f+.29f*s.zoom)+.17f*s.hit : 0.f;
+  const float bolt=s.strobePower ? 1.8f*flash :
+                   (SEGMENT.check3 ? flash*(.87f+.29f*s.zoom)+.17f*s.hit : 0.f);
   const float gain=255.f*opacity*s.visible*(.51f+.38f*e.swell+.09f*s.mid);
   const Ink night={.001f,.002f,.017f};
   const Ink ice={.69f,.95f,1.f}, deep={.055f,.16f,1.f};
@@ -3403,6 +3512,223 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
     }
   }
 }
+// Orthographic projection of a sphere (R=10.60, centre 14.5/14.5).
+// The mirror axis leans 0.136 rad in the image and 0.328 rad towards the eye.
+// Each word stores a latitude band (0 for the wall), a bevel and a 16-bit
+// longitude or wall angle. Flash data only. No per-frame sqrt/atan2/asin.
+static constexpr uint32_t mirrorMap[900]={
+  0x0000a000u,0x0000a174u,0x0000a303u,0x0000a4aeu,0x0000a677u,0x0000a85eu,0x0000aa66u,0x0000ac8du,0x0000aed4u,0x0000b13bu,
+  0x0000b3bdu,0x0000b65au,0x0000b90bu,0x0000bbcdu,0x0000be98u,0x0000c168u,0x0000c433u,0x0000c6f5u,0x0000c9a6u,0x0000cc43u,
+  0x0000cec5u,0x0000d12cu,0x0000d373u,0x0000d59au,0x0000d7a2u,0x0000d989u,0x0000db52u,0x0000dcfdu,0x0000de8cu,0x0000e000u,
+  0x00009e8cu,0x0000a000u,0x0000a191u,0x0000a341u,0x0000a511u,0x0000a704u,0x0000a91bu,0x0000ab57u,0x0000adb8u,0x0000b03du,
+  0x0000b2e4u,0x0000b5aau,0x0000b88au,0x0000bb7eu,0x0000be7eu,0x0000c182u,0x0000c482u,0x0000c776u,0x0000ca56u,0x0000cd1cu,
+  0x0000cfc3u,0x0000d248u,0x0000d4a9u,0x0000d6e5u,0x0000d8fcu,0x0000daefu,0x0000dcbfu,0x0000de6fu,0x0000e000u,0x0000e174u,
+  0x00009cfdu,0x00009e6fu,0x0000a000u,0x0000a1b2u,0x0000a389u,0x0000a586u,0x0000a7abu,0x0000a9fbu,0x0000ac76u,0x0000af1du,
+  0x0000b1ecu,0x0000b4e0u,0x0000b7f5u,0x0000bb22u,0x0000be5fu,0x0000c1a1u,0x0000c4deu,0x0000c80bu,0x0000cb20u,0x0000ce14u,
+  0x0000d0e3u,0x0000d38au,0x0000d605u,0x0000d855u,0x0000da7au,0x0000dc77u,0x0000de4eu,0x0000e000u,0x0000e191u,0x0000e303u,
+  0x00009b52u,0x00009cbfu,0x00009e4eu,0x0000a000u,0x0000a1dau,0x0000a3deu,0x0000a611u,0x0000a874u,0x0000ab0au,0x0000add3u,
+  0x0000b0ceu,0x0000b3f6u,0x0000b747u,0x0000bab7u,0x0000be3bu,0x0000c1c5u,0x0000c549u,0x0000c8b9u,0x0000cc0au,0x0000cf32u,
+  0x0000d22du,0x0000d4f6u,0x0000d78cu,0x0000d9efu,0x0000dc22u,0x0000de26u,0x0000e000u,0x0000e1b2u,0x0000e341u,0x0000e4aeu,
+  0x00009989u,0x00009aefu,0x00009c77u,0x00009e26u,0x0000a000u,0x0000a209u,0x0000a446u,0x0000a6bbu,0x0000a96au,0x0000ac57u,
+  0x0000af81u,0x0000b2e4u,0x0000b67au,0x0000ba38u,0x02ffeff6u,0x02fff7ffu,0x0000c5c8u,0x0000c986u,0x0000cd1cu,0x0000d07fu,
+  0x0000d3a9u,0x0000d696u,0x0000d945u,0x0000dbbau,0x0000ddf7u,0x0000e000u,0x0000e1dau,0x0000e389u,0x0000e511u,0x0000e677u,
+  0x000097a2u,0x000098fcu,0x00009a7au,0x00009c22u,0x00009df7u,0x0000a000u,0x0000a243u,0x0000a4c5u,0x0000a78du,0x0000aa9eu,
+  0x03ffd960u,0x03ffe432u,0x03ffeb20u,0x03fff0fdu,0x03fff669u,0x03fffbb3u,0x03ff011au,0x03ed06f1u,0x03590dddu,0x02c918ecu,
+  0x0000d562u,0x0000d873u,0x0000db3bu,0x0000ddbdu,0x0000e000u,0x0000e209u,0x0000e3deu,0x0000e586u,0x0000e704u,0x0000e85eu,
+  0x0000959au,0x000096e5u,0x00009855u,0x000099efu,0x00009bbau,0x00009dbdu,0x0000a000u,0x0000a28bu,0x0000a567u,0x0307dc1au,
+  0x044ee3b3u,0x0475e9a4u,0x0482eedcu,0x047cf3b3u,0x0466f859u,0x0442fcefu,0x040e0194u,0x0337066cu,0x03920babu,0x03ff11b1u,
+  0x03ff1990u,0x0000da99u,0x0000dd75u,0x0000e000u,0x0000e243u,0x0000e446u,0x0000e611u,0x0000e7abu,0x0000e91bu,0x0000ea66u,
+  0x00009373u,0x000094a9u,0x00009605u,0x0000978cu,0x00009945u,0x00009b3bu,0x00009d75u,0x0000a000u,0x04ffda5du,0x04ffe185u,
+  0x04ffe73au,0x04ffec3eu,0x04fff0deu,0x04fff543u,0x04fff988u,0x04fffdc3u,0x04ff0208u,0x04ff066cu,0x04f80b0cu,0x049c1016u,
+  0x042515dfu,0x03831d46u,0x0000e000u,0x0000e28bu,0x0000e4c5u,0x0000e6bbu,0x0000e874u,0x0000e9fbu,0x0000eb57u,0x0000ec8du,
+  0x0000912cu,0x00009248u,0x0000938au,0x000094f6u,0x00009696u,0x00009873u,0x00009a99u,0x04a5d707u,0x0447de76u,0x0414e440u,
+  0x0508e948u,0x0513ede0u,0x0512f232u,0x0506f65au,0x0410fa68u,0x0430fe6eu,0x045a027au,0x048e069cu,0x04ce0ae9u,0x04ff0f7cu,
+  0x04ff1484u,0x04ff1a5eu,0x046a2208u,0x0000e567u,0x0000e78du,0x0000e96au,0x0000eb0au,0x0000ec76u,0x0000edb8u,0x0000eed4u,
+  0x00008ec5u,0x00008fc3u,0x000090e3u,0x0000922du,0x000093a9u,0x00009562u,0x0536d214u,0x05b0da91u,0x05f1e0bbu,0x05ffe5f4u,
+  0x05ffeaa6u,0x05ffef04u,0x05fff32bu,0x05fff72eu,0x05fffb1du,0x05edff04u,0x05c502eeu,0x059406e9u,0x05590b04u,0x05120f54u,
+  0x044313f9u,0x04ac192au,0x04ff1f5du,0x04ff281cu,0x0000ea9eu,0x0000ec57u,0x0000edd3u,0x0000ef1du,0x0000f03du,0x0000f13bu,
+  0x00008c43u,0x00008d1cu,0x00008e14u,0x00008f32u,0x0000907fu,0x05afc93du,0x05ffd591u,0x05ffdc89u,0x05ffe227u,0x05e8e716u,
+  0x05d7eb9bu,0x05d3efdau,0x05d8f3eau,0x05e6f7dbu,0x05fdfbb9u,0x05ffff8eu,0x05ff0366u,0x05ff074bu,0x05ff0b4au,0x05ff0f73u,
+  0x05d813dfu,0x057a18b5u,0x05051e40u,0x0496253au,0x04ff3207u,0x0000ef81u,0x0000f0ceu,0x0000f1ecu,0x0000f2e4u,0x0000f3bdu,
+  0x000089a6u,0x00008a56u,0x00008b20u,0x00008c0au,0x00008d1cu,0x05f8ce80u,0x0574d75bu,0x052cddb3u,0x0600e30cu,0x061be7d6u,
+  0x0629ec46u,0x062cf079u,0x0626f481u,0x0617f86bu,0x0600fc44u,0x051e0015u,0x054403e5u,0x057207c0u,0x05a80bb1u,0x05e80fc5u,
+  0x05ff1411u,0x05ff18b4u,0x05ff1de5u,0x0594241du,0x04362cfbu,0x0000f2e4u,0x0000f3f6u,0x0000f4e0u,0x0000f5aau,0x0000f65au,
+  0x000086f5u,0x00008776u,0x0000880bu,0x000088b9u,0x00008986u,0x0625d068u,0x0692d843u,0x06d3de53u,0x06fbe38fu,0x06ffe84du,
+  0x06ffecbau,0x06fff0eeu,0x06fff4f9u,0x06fff8e9u,0x06f4fcc6u,0x06d6009au,0x06b0046eu,0x06830849u,0x064d0c37u,0x060f1043u,
+  0x053a1481u,0x058f1909u,0x05f41e0au,0x05ff23deu,0x05f32b8au,0x0000f67au,0x0000f747u,0x0000f7f5u,0x0000f88au,0x0000f90bu,
+  0x00008433u,0x00008482u,0x000084deu,0x00008549u,0x000085c8u,0x06ffd112u,0x06ffd88cu,0x06ffde85u,0x06ffe3bfu,0x06ffe885u,
+  0x06ffecfeu,0x06fff13fu,0x06fff559u,0x06fff957u,0x06fffd43u,0x06ff0124u,0x06ff0503u,0x06ff08e8u,0x06ff0cdcu,0x06fd10ecu,
+  0x06b51527u,0x066119a7u,0x05011e91u,0x057a2435u,0x05ff2b5au,0x0000fa38u,0x0000fab7u,0x0000fb22u,0x0000fb7eu,0x0000fbcdu,
+  0x00008168u,0x00008182u,0x000081a1u,0x000081c5u,0x06ffc3d9u,0x06f9d0e3u,0x0698d84eu,0x065cde54u,0x0636e3a4u,0x061fe882u,
+  0x0614ed15u,0x0613f170u,0x061bf5a4u,0x062bf9bbu,0x0643fdbeu,0x066301b5u,0x068a05a8u,0x06b809a0u,0x06ee0da4u,0x06ff11c1u,
+  0x06ff1607u,0x06ff1a8bu,0x06e71f74u,0x06702509u,0x052b2bfbu,0x05ff388fu,0x0000fe3bu,0x0000fe5fu,0x0000fe7eu,0x0000fe98u,
+  0x00007e98u,0x00007e7eu,0x00007e5fu,0x00007e3bu,0x06f9c2a6u,0x0614cfeeu,0x074fd78au,0x078dddbdu,0x07b5e339u,0x07cde842u,
+  0x07d8ecfdu,0x07d9f180u,0x07d1f5dau,0x07c0fa15u,0x07a7fe3bu,0x07860252u,0x075e0664u,0x072f0a77u,0x06090e95u,0x064912c9u,
+  0x06931724u,0x06e81bbbu,0x06ff20b4u,0x06ff2656u,0x06b22d50u,0x056839dcu,0x000001c5u,0x000001a1u,0x00000182u,0x00000168u,
+  0x00007bcdu,0x00007b7eu,0x00007b22u,0x00007ab7u,0x00007a38u,0x07c6ce1eu,0x07ffd62eu,0x07ffdcb3u,0x07ffe273u,0x07ffe7bcu,
+  0x07ffecb2u,0x07fff16du,0x07fff5fbu,0x07fffa68u,0x07fffebdu,0x07ff0301u,0x07ff073bu,0x07ff0b75u,0x07db0fb8u,0x0798140fu,
+  0x074c188au,0x060c1d42u,0x0673225du,0x06ef2826u,0x06ff2f62u,0x000005c8u,0x00000549u,0x000004deu,0x00000482u,0x00000433u,
+  0x0000790bu,0x0000788au,0x000077f5u,0x00007747u,0x0000767au,0x07ffcb31u,0x07ffd413u,0x07b8db17u,0x0788e13du,0x076be6dfu,
+  0x075dec27u,0x075bf12fu,0x0763f605u,0x0776fab6u,0x0791ff49u,0x07b503c8u,0x07e1083au,0x07ff0ca8u,0x07ff111cu,0x07ff15a2u,
+  0x07ff1a4bu,0x07cc1f33u,0x075f2483u,0x06242a95u,0x06d43261u,0x00000986u,0x000008b9u,0x0000080bu,0x00000776u,0x000006f5u,
+  0x0000765au,0x000075aau,0x000074e0u,0x000073f6u,0x000072e4u,0x07cbc683u,0x072dd0f0u,0x082cd8b5u,0x0864df6du,0x0886e58du,
+  0x0898eb47u,0x089cf0b8u,0x0893f5f1u,0x0880fafdu,0x0863ffe6u,0x083d04b4u,0x080e0970u,0x072b0e22u,0x076c12d7u,0x07b8179bu,
+  0x07ff1c83u,0x07ff21adu,0x07ff274eu,0x079b2dd6u,0x063236ceu,0x00000d1cu,0x00000c0au,0x00000b20u,0x00000a56u,0x000009a6u,
+  0x000073bdu,0x000072e4u,0x000071ecu,0x000070ceu,0x00006f81u,0x0765bd69u,0x089acc33u,0x08ffd530u,0x08ffdcbeu,0x08ffe390u,
+  0x08ffe9ecu,0x08ffeff1u,0x08fff5b3u,0x08fffb3fu,0x08ff009du,0x08ff05d7u,0x08ff0af6u,0x08c51004u,0x087d150eu,0x082a1a24u,
+  0x07351f5fu,0x07a224e4u,0x07ff2afbu,0x07ff3250u,0x07293ee7u,0x0000107fu,0x00000f32u,0x00000e14u,0x00000d1cu,0x00000c43u,
+  0x0000713bu,0x0000703du,0x00006f1du,0x00006dd3u,0x00006c57u,0x00006a9eu,0x08ffc479u,0x08ffcfcdu,0x08d0d8a6u,0x0897e081u,
+  0x0877e7c9u,0x086beea9u,0x0871f535u,0x0886fb79u,0x08a80180u,0x08d70752u,0x08ff0cf9u,0x08ff1282u,0x08ff17fdu,0x08ff1d7fu,
+  0x08a22328u,0x0825292fu,0x07723001u,0x07ff3902u,0x00001562u,0x000013a9u,0x0000122du,0x000010e3u,0x00000fc3u,0x00000ec5u,
+  0x00006ed4u,0x00006db8u,0x00006c76u,0x00006b0au,0x0000696au,0x0000678du,0x00006567u,0x087bc6eau,0x0917d20eu,0x096cdb88u,
+  0x099de440u,0x09b2ec76u,0x09b0f441u,0x099afba9u,0x097302b3u,0x093d0967u,0x08070fd1u,0x08581602u,0x08b71c13u,0x08ff2224u,
+  0x08ff2864u,0x08dd2f2fu,0x081e376bu,0x00001a99u,0x00001873u,0x00001696u,0x000014f6u,0x0000138au,0x00001248u,0x0000112cu,
+  0x00006c8du,0x00006b57u,0x000069fbu,0x00006874u,0x000066bbu,0x000064c5u,0x0000628bu,0x00006000u,0x09d2c64fu,0x09ffd2a0u,
+  0x09ffddbcu,0x09ffe848u,0x09fff250u,0x09fffbc1u,0x09ff048au,0x09ff0cadu,0x09ff143bu,0x09ae1b58u,0x093a222eu,0x084a28fau,
+  0x08e63018u,0x08ff385du,0x00002000u,0x00001d75u,0x00001b3bu,0x00001945u,0x0000178cu,0x00001605u,0x000014a9u,0x00001373u,
+  0x00006a66u,0x0000691bu,0x000067abu,0x00006611u,0x00006446u,0x00006243u,0x00006000u,0x00005d75u,0x00005a99u,0x09ffc02fu,
+  0x0946cf5du,0x0a20de50u,0x0a45ed57u,0x0a34fb8eu,0x09080826u,0x096412f1u,0x09d71c3cu,0x09ff2480u,0x09ff2c3au,0x096933ffu,
+  0x08743cecu,0x00002567u,0x0000228bu,0x00002000u,0x00001dbdu,0x00001bbau,0x000019efu,0x00001855u,0x000016e5u,0x0000159au,
+  0x0000685eu,0x00006704u,0x00006586u,0x000063deu,0x00006209u,0x00006000u,0x00005dbdu,0x00005b3bu,0x00005873u,0x00005562u,
+  0x096ea9a6u,0x0affbc0bu,0x0affd3d2u,0x0afff8e0u,0x0aff1558u,0x0af424a9u,0x0a392eb9u,0x099236fbu,0x09ff3f33u,0x09514ab3u,
+  0x00002a9eu,0x0000278du,0x000024c5u,0x00002243u,0x00002000u,0x00001df7u,0x00001c22u,0x00001a7au,0x000018fcu,0x000017a2u,
+  0x00006677u,0x00006511u,0x00006389u,0x000061dau,0x00006000u,0x00005df7u,0x00005bbau,0x00005945u,0x00005696u,0x000053a9u,
+  0x0000507fu,0x00004d1cu,0x00004986u,0x000045c8u,0x0af46eeau,0x0a75613bu,0x00003a38u,0x0000367au,0x000032e4u,0x00002f81u,
+  0x00002c57u,0x0000296au,0x000026bbu,0x00002446u,0x00002209u,0x00002000u,0x00001e26u,0x00001c77u,0x00001aefu,0x00001989u,
+  0x000064aeu,0x00006341u,0x000061b2u,0x00006000u,0x00005e26u,0x00005c22u,0x000059efu,0x0000578cu,0x000054f6u,0x0000522du,
+  0x00004f32u,0x00004c0au,0x000048b9u,0x00004549u,0x000041c5u,0x00003e3bu,0x00003ab7u,0x00003747u,0x000033f6u,0x000030ceu,
+  0x00002dd3u,0x00002b0au,0x00002874u,0x00002611u,0x000023deu,0x000021dau,0x00002000u,0x00001e4eu,0x00001cbfu,0x00001b52u,
+  0x00006303u,0x00006191u,0x00006000u,0x00005e4eu,0x00005c77u,0x00005a7au,0x00005855u,0x00005605u,0x0000538au,0x000050e3u,
+  0x00004e14u,0x00004b20u,0x0000480bu,0x000044deu,0x000041a1u,0x00003e5fu,0x00003b22u,0x000037f5u,0x000034e0u,0x000031ecu,
+  0x00002f1du,0x00002c76u,0x000029fbu,0x000027abu,0x00002586u,0x00002389u,0x000021b2u,0x00002000u,0x00001e6fu,0x00001cfdu,
+  0x00006174u,0x00006000u,0x00005e6fu,0x00005cbfu,0x00005aefu,0x000058fcu,0x000056e5u,0x000054a9u,0x00005248u,0x00004fc3u,
+  0x00004d1cu,0x00004a56u,0x00004776u,0x00004482u,0x00004182u,0x00003e7eu,0x00003b7eu,0x0000388au,0x000035aau,0x000032e4u,
+  0x0000303du,0x00002db8u,0x00002b57u,0x0000291bu,0x00002704u,0x00002511u,0x00002341u,0x00002191u,0x00002000u,0x00001e8cu,
+  0x00006000u,0x00005e8cu,0x00005cfdu,0x00005b52u,0x00005989u,0x000057a2u,0x0000559au,0x00005373u,0x0000512cu,0x00004ec5u,
+  0x00004c43u,0x000049a6u,0x000046f5u,0x00004433u,0x00004168u,0x00003e98u,0x00003bcdu,0x0000390bu,0x0000365au,0x000033bdu,
+  0x0000313bu,0x00002ed4u,0x00002c8du,0x00002a66u,0x0000285eu,0x00002677u,0x000024aeu,0x00002303u,0x00002174u,0x00002000u,
+};
+// Kula disco. Facets are fixed to the rotating globe. Each facet has one
+// normal and one persistent reflectivity. Moving light sources are driven
+// by musical envelopes. The dark gap between facets crosses subpixel centres.
+static inline float mirrorStar(float x,float y,float a) {
+  const float u=fabsf(x),v=fabsf(y);
+  return ridge(highOf(u,v),a)*ridge(lowOf(u,v),.94f);
+}
+static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
+  const int w=SEG_W,h=SEG_H,side=w<h?w:h;
+  const bool grid=w==30 && h==30;
+  const float unit=30.f/float(side);
+  const Expression& e=s.music;
+  // 51 full turns per phase wrap. The fractional rotation is seamless
+  // through either end, including when a musical accent reverses motion.
+  const float turns=s.phase*(.51f/tau);
+  const float spin=turns-int(turns);
+  const float pan=quickSine(s.travel), drift=quickCosine(e.drift);
+  const float warm=sat(.66f*e.voice+.43f*e.note+.19f*pan);
+  const float high=sat(.43f*e.air+.83f*s.spark+.44f*s.snap);
+  const float body=sat(.62f*e.low+.38f*s.bass);
+  const float kick=s.flash, sharp=s.strobePower ? kick : 0.f;
+  const float soft=s.strobePower ? 0.f : kick;
+  const float gain=255.f*s.visible*opacity*(.55f+.27f*s.energy+.17f*e.swell);
+  const Ink frost={.82f,.965f,1.f}, ink={.008f,.010f,.053f};
+  const Ink blue=mixInk({.045f,.32f,1.f},{.01f,.98f,.90f},.47f+.44f*drift);
+  const Ink rose=mixInk({.54f,.018f,1.f},{1.f,.035f,.43f},.58f+.40f*pan);
+  const Ink gold=mixInk({1.f,.14f,.38f},{1.f,.71f,.15f},warm);
+  const Ink edge=mixInk({.23f,.025f,.85f},blue,.25f+.57f*body);
+  const float keyX=-.43f+.16f*pan,keyY=-.23f-.11f*e.voice;
+  const float fillX=.43f+.129f*drift,fillY=.40f-.13f*e.note;
+  // Project the two brightest lights to the image for diffraction spikes.
+  const float starX=14.5f+10.50f*keyX-1.43f*(keyY-.269f);
+  const float starY=14.5f+1.43f*keyX+10.50f*(keyY-.269f);
+  const float tinyX=14.5f+10.50f*fillX-1.43f*(fillY-.255f);
+  const float tinyY=14.5f+1.43f*fillX+10.50f*(fillY-.255f);
+  static constexpr uint8_t count[10]={5,10,16,20,22,22,20,16,10,5};
+  static constexpr float invCount[10]={.2f,.1f,.0625f,.05f,1.f/22.f,1.f/22.f,.05f,.0625f,.1f,.2f};
+  static constexpr float latY[10]={-.98769f,-.89101f,-.70711f,-.45399f,-.15643f,
+                                    .15643f,.45399f,.70711f,.89101f,.98769f};
+  static constexpr float latR[10]={.15643f,.45399f,.70711f,.89101f,.98769f,
+                                    .98769f,.89101f,.70711f,.45399f,.15643f};
+  // Keep the number of taps bounded even on a larger virtual segment.
+  for(int iy=0;iy<h;iy++) {
+    const int j=grid ? iy : int(floorf(15.f+(iy+.5f-h*.5f)*unit));
+    for(int ix=0;ix<w;ix++) {
+      const int i=grid ? ix : int(floorf(15.f+(ix+.5f-w*.5f)*unit));
+      Ink c={};
+      if(unsigned(i)<30u && unsigned(j)<30u) {
+        const uint32_t cell=mirrorMap[30*j+i];
+        const float longitude=(cell&65535u)*(1.f/65536.f);
+        const float r=gridRadius[gridIndex(i,j)];
+        if(cell>>24) {
+          const int row=int(cell>>24)-1;
+          const int n=count[row];
+          const float q=(1.f+longitude-spin)*n;
+          const int t=int(q);
+          const float f=q-t;
+          const int tile=t<n ? t : t-n;
+          const float turn=(t+.5f)*invCount[row]+spin;
+          const float x=latR[row]*waveSin(turn), y=latY[row];
+          const float z=sat(latR[row]*waveSin(turn+.25f));
+          const float edgeY=((cell>>16)&255u)*(1.f/255.f);
+          const float edgeX=sat(3.29f*lowOf(f,1.f-f));
+          const float face=.012f+.988f*smooth(edgeX*edgeY);
+          // A stable distribution of darker glass and occasional hot mirrors.
+          const uint32_t id=unsigned(tile+29*row+37);
+          const uint32_t hash=(id*0x85ebca6bu)^(id*id*0x9e3779b9u);
+          const float albedo=(hash>>24)*(1.f/255.f);
+          const float clear=.15f+1.08f*albedo*albedo;
+          const float key=ridge(x-keyX,.57f)*ridge(y-keyY,.54f);
+          const float fill=ridge(x-fillX,.49f)*ridge(y-fillY,.48f);
+          const float field=ridge(x+.38f,.76f)*ridge(y-.68f,.53f);
+          const float silk=ridge(x-.54f-.13f*pan,.35f)*ridge(y+.48f,.64f);
+          const float stripe=ridge(y-.26f*x+.08f+.23f*drift,.32f);
+          const float rim=1.f-z;
+          const float halo=ridge(r-10.40f,1.12f);
+          const float glint=smooth((albedo-.63f)*3.4f);
+          const float light=glint*(.048f+.43f*high+.16f*soft+.27f*key+.15f*fill);
+          const float ping=sharp*smooth((albedo-.61f)*4.0f)*1.6f;
+          const Ink silver=mixInk(frost,blue,.36f+.25f*pan);
+          const Ink surface=silver*(.21f+.25f*z)+blue*(.15f+1.75f*key+.76f*field+.59f*stripe)+
+                            rose*(.13f+1.77f*fill+.98f*silk+.55f*field+.43f*rim)+
+                            gold*((.18f+.91f*warm)*silk+.68f*fill*e.voice)+
+                            frost*(key*key*(.45f+.49f*body)+fill*fill*.43f+.06f*stripe);
+          c=ink+surface*(face*clear*(.71f+.17f*body+.40f*soft)*(.88f+.22f*ridge(y+.2f,.77f)))+
+            frost*((light+ping)*face)+edge*(.52f*halo*(.61f+.39f*face)+.033f*rim)+
+            silver*(.24f*halo+face*(.018f+.059f*albedo));
+          const float a=mirrorStar(i-starX,j-starY,3.26f+1.73f*high+1.5f*kick);
+          const float b=mirrorStar(i-tinyX,j-tinyY,2.56f+1.13f*e.voice+1.44f*kick);
+          c=c+frost*(a*(1.37f+high+.68f*soft+1.45f*sharp)+b*(.33f+.48f*e.voice+.80f*kick));
+        } else {
+          // Reflections sweep across the walls in narrow rotating sectors.
+          const float facet=(1.f+longitude-spin)*11.f;
+          const int sector=int(facet);
+          const int slot=sector<11 ? sector : sector-11;
+          const float axis=(facet-sector-.5f)*r*(tau/11.f);
+          const float reach=12.19f+float((slot*7+1)%11)*.54f+1.17f*s.hit+
+                            1.26f*waveSin(spin+slot*.36f);
+          const float u=r-reach;
+          const float beam=ridge(axis,1.1f+.49f*body);
+          const float spot=ridge(axis,1.46f)*ridge(u,1.46f);
+          const float echo=ridge(axis+2.94f,1.34f)*ridge(u+2.19f,1.32f);
+          const float wall=smooth((r-10.8f)*.58f);
+          const Ink tone=slot%3==0 ? blue : (slot%3==1 ? rose : gold);
+          const float shaft=beam*ridge(r-11.45f,9.8f)*(.014f+.04f*body+.36f*soft+.40f*sharp);
+          c=edge*((.03f+.033f*body+.025f*s.hit)*ridge(r-10.4f,3.5f)+.36f*ridge(r-10.52f,.9f))+
+            tone*((.63f+.65f*high+.66f*kick)*wall*(spot+.26f*echo)+shaft)+
+            frost*(spot*wall*(.10f+.37f*high+sharp));
+          if(j<5 && (i==14 || i==15))
+            c=(i==14 ? frost : blue)*(j==3 ? 1.15f : (i==14?.47f:.089f));
+          else if(j==3 && (i==13 || i==16)) c=blue*.68f;
+        }
+      }
+      const uint32_t base=opacity<1.f ? SEGMENT.getPixelColorXY(ix,iy) : 0u;
+      const unsigned rr=unsigned(c.r*gain+.5f)+((base>>16)&255u);
+      const unsigned gg=unsigned(c.g*gain+.5f)+((base>>8)&255u);
+      const unsigned bb=unsigned(c.b*gain+.5f)+(base&255u);
+      SEGMENT.setPixelColorXY(ix,iy,((rr<255?rr:255)<<16)|((gg<255?gg:255)<<8)|(bb<255?bb:255));
+    }
+  }
+}
 static void render(uint8_t startMode) {
   if(!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
   const int w=SEG_W,h=SEG_H;
@@ -3422,6 +3748,8 @@ static void render(uint8_t startMode) {
   const float opacity=(s.active==mode4D?f:0.f)+(s.origin==mode4D?1.f-f:0.f);
   const float sky=(s.active==modeAurora?f:0.f)+(s.origin==modeAurora?1.f-f:0.f);
   const float storm=(s.active==modeStorm?f:0.f)+(s.origin==modeStorm?1.f-f:0.f);
+  const float disco=(s.active==modeDisco?f:0.f)+(s.origin==modeDisco?1.f-f:0.f);
+  if(disco>=1.f) { drawDisco(s,1.f); return; }
   if(storm>=1.f) { drawStorm(s,1.f); return; }
   if(sky>=1.f) { drawAurora(s,1.f); return; }
   const float colorValue=colourControl(startMode);
@@ -3504,6 +3832,7 @@ static void render(uint8_t startMode) {
   if(pixels) finishGrid(s,pixels,1); else kickLight(s);
   if(sky>0.f) drawAurora(s,sky);
   if(storm>0.f) drawStorm(s,storm);
+  if(disco>0.f) drawDisco(s,disco);
 }
 } // namespace Infinity30
 static void mode_infinity4d()  { Infinity30::render(Infinity30::mode4D); }
@@ -3515,16 +3844,20 @@ static void mode_i30_plasma()  { Infinity30::render(3); }
 static void mode_i30_sub()     { Infinity30::render(4); }
 static void mode_i30_weave()   { Infinity30::render(Infinity30::modeWeave); }
 #define I30_CONTROLS "@,Czułość stopy,,,,Miks efektów,Zmiana kierunku,Błysk;;;2f;ix=170,o1=0,o2=1,o3=1"
+#define I30_STROBE "@,Czułość stopy,,,Strobo od 60%,Miks efektów,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1"
 static const char i30_mandala_name[] PROGMEM = "C.K Neonowa mandala" I30_CONTROLS;
 static const char i30_rings_name[]   PROGMEM = "C.K Kręgi bez końca" I30_CONTROLS;
 static const char i30_lotus_name[]   PROGMEM = "C.K Cyfrowy lotos" I30_CONTROLS;
 static const char i30_plasma_name[]  PROGMEM = "C.K Lustrzana plazma" I30_CONTROLS;
-static const char i30_sub_name[]     PROGMEM = "C.K Głośnik techno" I30_CONTROLS;
+static const char i30_sub_name[]     PROGMEM = "C.K Głośnik techno" I30_STROBE;
 static const char i30_weave_name[]   PROGMEM = "C.K Wstęgi rytmu" I30_CONTROLS;
 static void mode_i30_hypno() { Infinity30::render(Infinity30::modeHypno); }
-static const char i30_hypno_name[] PROGMEM = "C.K Hipnoza" I30_CONTROLS;
+static const char i30_hypno_name[] PROGMEM = "C.K Hipnoza" I30_STROBE;
 static void mode_i30_storm() { Infinity30::render(Infinity30::modeStorm); }
-static const char i30_storm_name[] PROGMEM = "C.K Burza magnetyczna" I30_CONTROLS;
+static const char i30_storm_name[] PROGMEM = "C.K Burza magnetyczna" I30_STROBE;
+static void mode_i30_disco() { Infinity30::render(Infinity30::modeDisco); }
+static const char i30_disco_name[] PROGMEM = "C.K Kula disco" I30_STROBE;
+#undef I30_STROBE
 #undef I30_CONTROLS
 static void mode_i30_aurora()  { Infinity30::render(Infinity30::modeAurora); }
 static const char i30_aurora_name[] PROGMEM = "C.K Zorza polarna@,Czułość stopy,,,,Miks efektów,Zmiana kierunku,Poświata;;;2f;ix=170,o1=0,o2=1,o3=1";
@@ -3562,6 +3895,7 @@ class UserFxUsermod : public Usermod {
     strip.addEffect(255, &mode_i30_aurora, i30_aurora_name);
     strip.addEffect(255, &mode_i30_hypno, i30_hypno_name);
     strip.addEffect(255, &mode_i30_storm, i30_storm_name);
+    strip.addEffect(255, &mode_i30_disco, i30_disco_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
