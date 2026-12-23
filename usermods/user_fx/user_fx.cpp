@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 4.3 PL. All ten effects share one music engine.
+// Infinity30 | 4.4 PL. All ten effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -1638,15 +1638,15 @@ struct Env {
   float weight, lead, sheen, visible, returnGlow, voxPhase;
   float noise, prevPunch, prevClap, prevAir;
   float impactMean, zoomPeak, zoom, clapEdge;
-  bool awake, waitingDrop;
+  bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1;
+
   uint8_t facet, shapeTarget;
   Wave pulse[2];
   float support, depth, emphasis, foundation;
   bool hasMusic, mixReady, turnReady;
   uint8_t active, origin, samples, inputKind;
-  bool peak, armed, seen, backwards;
   uint8_t binHistory[16];
-  bool hasCanvas; // stored in former padding
+  float bottom; // short trough of the lowest two FFT bands
 };
 static inline __attribute__((always_inline)) float sat(float x) { return x < 0.f ? 0.f : (x>1.f ? 1.f : x); }
 static inline __attribute__((always_inline)) float smooth(float x) { x=sat(x); return x*x*(3.f-2.f*x); }
@@ -2141,7 +2141,77 @@ static void advance(Env& s,Bands b,uint8_t id,uint32_t now,bool first) {
         (bassUp>.55f*gate && rise>.18f*gate && subUp>.31f*gate)))
       accept=true;
   }
-  const bool kicked=live && SEGMENT.intensity && !rumble && !pitched && accept && now-s.lastHit>=guard;
+  // Combine consecutive rises of bins 0 and 1. On a small microphone the
+  // kick can peak one analysis frame later than the melodic overtones.
+  const float root=.46f*b.sub+.54f*(b.bins[1]/255.f);
+  const float delta=.46f*(b.sub-prevSub)+.54f*(rise-.47f*punchRise)/.53f;
+  if(!stable || !s.awake) s.bottom=root;
+  const float climb=root-s.bottom;
+  s.bottom=track(s.bottom,root,dt,6.f,39.f);
+  bool drum=false;
+  if(b.kind==2 && live && now-s.lastHit>=guard) {
+    const bool paired=b.sub>.083f && b.bins[1]>=24 && b.low>1.3f*gate &&
+            b.sub>.30f*b.bodyLow && b.sub>.24f*b.punch && b.bins[1]>.40f*b.bins[2];
+    const bool steady=s.seen && s.samples>=2 && s.confidence>.63f;
+    const bool onTime=steady && error<.094f;
+    const bool settled=s.seen && s.samples>=3 && s.period>640.f && s.confidence>.72f;
+    const bool slowStart=s.seen && (s.samples==1 || s.samples==2) && s.intervals[0]>=690u && s.intervals[0]<1000u
+                    && (s.samples==1 || s.intervals[1]>=648u);
+    const bool seek=!s.seen || s.samples<2 || s.confidence<.45f;
+    const float room=gate*1.12f+.043f+.12f*s.lowBed;
+    const float drive=climb+.23f*delta+.14f*fminf(subUp,bassUp);
+    const float snap=fmaxf(b.bins[10],fmaxf(b.bins[11],b.bins[12]))/255.f;
+    const bool bright=snap>.27f && snap>.97f*root && b.crack>.25f*root;
+    const bool rising=delta>.44f*gate && (subUp>.31f*gate || bassUp>gate) && climb>gate;
+    const bool liftBass=paired && rising && drive>room*(onTime?.87f:1.32f)
+              && root>s.lowBed*(onTime?.93f:1.04f) && root>.094f;
+    // A held bass and a narrow clap often peak together halfway through a
+    // beat. Keep the colour accent, but require a new edge for the wave.
+    const bool crowded=settled || slowStart || bright || (seek && since<518.f && s.lowBed<.35f);
+    if(s.seen && crowded && since<1100.f && s.lowBed>.065f && b.sub>.025f) {
+      if(!onTime && bright && (drive<room*1.54f || root<1.26f*s.lowBed) && rise<.36f) accept=false;
+      if(!onTime && drive<room*.76f && rise<.25f && b.low<.92f && root<s.lowBed*1.20f) accept=false;
+    }
+    const bool lowPair=b.sub>.78f*(b.bins[1]/255.f) || (s.lowBed<.31f && (settled || slowStart || b.sub>.57f*b.punch));
+    const bool candidate=settled || (slowStart && (s.samples==2 || s.lowBed<.43f)) ||
+                         (seek && since>533.f && since<880.f && s.lowBed<.425f &&
+                         (b.sub>.78f*(b.bins[1]/255.f) || s.lowBed<.17f)) ||
+                         (!s.seen && b.sub>.79f*(b.bins[1]/255.f) && s.lowBed<.12f);
+    if(liftBass && lowPair && candidate && (!bright || drive>1.54f*room || onTime || !s.seen) &&
+       (!pitched || (subUp>.62f*gate && bassUp>.82f*gate && b.sub>.40f*b.bodyLow)) &&
+       (!rumble || (b.bins[2]>10 && subUp>gate && bassUp>gate))) drum=true;
+    // With little sub-bass, the first part of a kick may look pitched.
+    // Recover it only on a second simultaneous rise in all three low
+    // bins after a quiet bed. A single note or a clap is insufficient.
+    if(pitched && !rumble && paired && prevSub>.065f && s.lowBed<.23f &&
+       b.sub>.44f*b.bodyLow && b.low>.46f && b.low>.82f*b.bodyLow &&
+       subUp>.105f+gate && bassUp>.105f+gate && punchRise>.08f+gate &&
+       drive>2.25f*room && b.crack<.18f && !bright) drum=true;
+    // In a stable, spacious rhythm, require a more decisive attack between
+    // pulses. A long pause or genuinely new accents can release the lock.
+    if(slowStart && since<.855f*s.intervals[0] && s.lowBed>.12f && rise<.21f && delta<.18f && height<.13f)
+      drum=accept=false;
+    if(settled && s.lowBed>.065f && b.sub>.03f) {
+      const float last=beatSpan(s.intervals[0],s.period);
+      // Correct modest timing jitter before judging the next onset.
+      const float phase=ratio+(s.samples>3 ? .68f*fmaxf(-.10f,fminf(.10f,(last-s.period)/s.period)):0.f);
+      const bool halfTime=(s.samples>=4 && s.confidence>.89f &&
+              s.intervals[1]>1.65f*s.period && s.intervals[0]>1.65f*s.period);
+      if(phase<.906f && rise<.53f && delta<.58f && (root<s.lowBed*2.f || ratio>.71f)) drum=accept=false;
+      if(ratio<1.17f && height<-.026f && drive<.64f*room && rise<.12f) drum=accept=false;
+      if(s.confidence>.85f && phase<(halfTime?1.945f:1.885f) && phase>(s.samples>4?1.121f:1.21f)
+         && rise<.53f && delta<.58f && root<s.lowBed*2.0f) drum=accept=false;
+      // Broadband snare transients often include bass leakage for 1-3 frames.
+      const bool noiseBurst=b.air+b.top>.048f || (s.treble+s.sheen>.10f && s.snap>.14f);
+      const bool clapTail=(s.presence>.29f && s.snap>.27f) || (b.crack>.28f && b.crack>.50f*b.low);
+      if((halfTime && phase>.84f && phase<1.17f &&
+          drive<1.01f*room && rise<.23f && delta<.18f) ||
+         (noiseBurst && clapTail && height<.23f && punchRise<.35f && delta<.36f) ||
+         (bright && drive<room*.79f && punchRise<.15f && s.lowBed>.33f)) drum=accept=false;
+    }
+  }
+  const bool kicked=live && SEGMENT.intensity && now-s.lastHit>=guard &&
+                    (drum || (!rumble && !pitched && accept));
   s.peak=b.peak; s.previous=b.low;
   s.floorLevel=track(s.floorLevel,b.low,dt,2.4f,2.4f);
   s.hit=track(s.hit,0.f,dt,10.f,9.f);
@@ -2421,22 +2491,19 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
     p.warp=s.voxPhase*.15915494f;
   }
   if(fx==4) {
-    // The sub uses the five mode-specific fields for water lighting.
-    // Glide the reflected light with the music, independent of the beat clock.
-    p.pupil=quickCosine(e.drift+s.travel);
-    p.wind=quickSine(e.drift+s.travel);
+    // All parts share a single centre and a Euclidean distance in LED units.
     p.spin=sat(.71f*e.low+.52f*s.bass);
-    p.bend=.87f+.22f*(.60f+.29f*e.voice+.11f*e.air);
-    p.warp=.20f+.39f*p.spin;
-    // Width, energy and dispersion are common to every point on a crest.
+    p.bend=.96f+.06f*e.voice+.04f*e.air;
     for(int i=0;i<2;++i) {
       const Wave& w=s.pulse[i];
       if(w.level<=0.f) continue;
       const float reach=w.radius-4.23f;
-      const float decay=1.f-smooth((reach-8.42f)*.088f);
-      const float mass=sat(.39f*p.spin+1.56f*(w.level-.58f));
-      p.wake[i]=WaterFront{6.96f+reach*1.017f,w.level*decay*(i==1?.51f:1.f),
-                           mass,1.f/(.90f+.35f*mass)};
+      // Let the first ring reach the edges before its reflection dissolves.
+      const float decay=1.f-smooth((reach-8.6f)*.091f);
+      const float mass=sat(.35f*p.spin+1.50f*(w.level-.58f));
+      const float echo=i==1 ? .33f*(1.f-.76f*s.hit) : 1.f;
+      p.wake[i]=WaterFront{7.27f+reach*1.017f,w.level*decay*echo,
+                           mass,1.f/(1.04f+.25f*mass)};
     }
     return p;
   }
@@ -2564,64 +2631,31 @@ static inline Ink plasma(float x,float y,float r,const Frame &p) {
 }
 // Techno Sub | moving dust cap, dark rubber surround, indexed rim and two
 // outward-travelling pressure fronts. Distances are in 30x30 matrix pixels.
-// Signed distance to a wave on a shallow, rippled surface. The two
-// opposite highlights share the same normal, preserving half-turn symmetry.
-static inline Ink speakerWater(float x,float y,float radius,const Frame &p,
-                              Ink cone) {
-  // Skip the flat water before deriving the surface normal.
-  if((p.wake[0].gain<=0.f || radius>p.wake[0].radius+4.9f || radius<p.wake[0].radius-13.8f) &&
-     (p.wake[1].gain<=0.f || radius>p.wake[1].radius+4.9f || radius<p.wake[1].radius-13.8f))
-    return cone;
-  const float outside=smooth((radius-4.34f)*.72f);
-  const float inv=1.f/radius;
-  const float nx=x*inv,ny=y*inv;
-  const float ux=nx*p.pupil+ny*p.wind;
-  const float uy=ny*p.pupil-nx*p.wind;
-  const float axis=ux*ux-uy*uy;
-  const float facets=2.f*axis*axis-1.f;
-  const float bend=(.53f*axis+.39f*facets+.65f*ux*uy)*p.warp;
-  const float surface=radius+outside*(bend+.126f*ny*ny*(radius-4.34f));
-  const float refraction=(.49f+1.08f*p.spin)*(facets*uy*ux+.31f*axis);
-  const float ripples=axis*(2.f*facets-1.f);
-  const float glare=ripples*ripples;
-  const float light=sat(.5f+.5f*axis);
-  const float caustic=light*light*light;
-  const float opposite=(1.f-light)*(1.f-light);
-  const Ink frost={.68f,.95f,1.f}, deep={.12f,.025f,.89f};
-  const Ink film=mixInk({.012f,.84f,1.f},{.30f,.014f,1.f},.54f-.41f*axis);
-  const Ink rim=mixInk({.014f,.93f,1.f},{.93f,.035f,.46f},p.colour*.73f+.24f*opposite);
-  const float detail=glare*(.70f+.30f*facets);
-  const float drift=.28f*axis+.19f*facets+.55f*refraction;
-  // Draw the older wake first. A new depression can hide a previous crest.
+// Water is a radial height profile. Only the tint varies with the light.
+// A thin bright lip, a dark trough, then successively smaller reflections.
+static inline Ink speakerWater(float radius,const Frame &p,Ink cone) {
+  const float outside=smooth((radius-6.15f)*.98f);
+  const Ink crest=mixInk({.012f,.77f,1.f},{1.f,.036f,.49f},.10f+.73f*p.colour);
+  const Ink back=mixInk({.10f,.12f,1.f},{.01f,.85f,.95f},.24f+.51f*p.voice);
+  const Ink sky={.62f,.95f,1.f}, deep={.046f,.028f,.82f};
   for(int i=1;i>=0;--i) {
     const WaterFront& w=p.wake[i];
-    if(w.gain<=0.f) continue;
-    const float d=surface-w.radius+refraction*.22f;
-    if(d>3.9f || d< -10.2f) continue;
-    const float strength=outside*w.gain;
-    const float mass=w.mass;
-    const float second=d+4.18f-drift;
-    const float third=d+7.79f-.57f*axis+.50f*refraction;
-    const float top=ridge(d*w.invWidth,1.f);
-    const float face=ridge(d+.42f,2.25f);
-    const float hollow=ridge(d+1.90f,1.66f);
-    const float crest=ridge(second,1.14f);
-    const float swell=ridge(second+.35f,2.09f);
-    const float ripple=ridge(third,1.31f);
-    const float lens=crest*.58f+top+.26f*ripple;
-    const float trough=.93f*hollow+.61f*ridge(second+1.66f,1.35f);
-    cone=cone*(1.f-strength*sat(trough+(.71f*face+.41f*swell)));
-    // Shadow, coloured slope, reflected sky and a narrow specular lip.
-    Ink c=deep*((.16f+.15f*mass)*ridge(d-1.10f,2.46f)+.28f*swell);
-    c=c+rim*((.76f+.48f*mass)*top+(.28f+.50f*caustic)*face);
-    c=c+film*((.38f+.41f*mass+.26f*opposite)*crest+.60f*mass*mass*ripple);
-    c=c+frost*((.10f+1.26f*caustic+.35f*p.glint)*ridge(d-.29f,.95f)
-              +(.08f+.79f*opposite)*ridge(second-.24f,.84f)
-              +(.065f+.32f*glare)*mass*ripple+.26f*detail*lens);
-    cone=cone+c*(strength*p.bend);
-    // The short glancing reflection follows the back slope towards the cone.
-    const float reflected=ridge(second+1.89f+refraction,1.19f);
-    cone=cone+rim*(strength*.49f*detail*reflected);
+    const float d=radius-w.radius;
+    if(w.gain<=0.f || d>3.1f || d< -9.4f) continue;
+    const float strength=outside*w.gain*p.bend;
+    const float lip=ridge(d*w.invWidth,1.f);
+    const float face=ridge(d+.40f,2.14f);
+    const float trough=ridge(d+2.10f,1.76f);
+    const float second=ridge(d+4.18f,1.26f);
+    const float third=ridge(d+7.82f,1.44f);
+    const float reflection=ridge(d+4.54f,2.11f);
+    cone=cone*(1.f-sat(strength*(.93f*trough+.65f*face+.41f*reflection)));
+    Ink c=deep*(.24f*ridge(d-1.10f,2.f)+.17f*reflection);
+    c=c+crest*((.87f+.25f*w.mass)*lip+.33f*face);
+    c=c+back*((.52f+.20f*w.mass)*second+.12f*w.mass*third+.16f*reflection);
+    c=c+sky*((.30f+.16f*w.mass+.12f*p.glint)*ridge(d-.22f,.84f)
+             +.15f*ridge(d+3.98f,.79f)+.042f*third);
+    cone=cone+c*strength;
   }
   return cone;
 }
@@ -2630,13 +2664,14 @@ static Ink speaker(float x,float y,float radius,const Frame &p) {
   const Ink white={.85f,.97f,1.f};
   // Scale just the housing by 0.84. Keep full travel to the corners.
   const float r=radius*(1.f/.84f);
-  const float panelX=x,panelY=y;
   x*=1.f/.84f; y*=1.f/.84f;
   Ink c{};
-  // No cone, rim, arc or halo reaches 12.5 housing units.
-  if(r<12.5f) {
+  // The housing ends below 8 units.
+  if(r<8.f) {
     const float u=fabsf(x*p.ca+y*p.sa),v=fabsf(y*p.ca-x*p.sa);
-    float push=p.zoom;
+    // Preserve the original small diaphragm. Give even a quiet hit a
+    // short visible stroke without expanding the whole cabinet.
+    const float push=sat(.75f*p.zoom+.31f*p.hit+.11f*p.low);
     float cap=1.38f+.94f*push;
     float cone=3.64f+.66f*push;
     float wall=5.32f+.27f*push;
@@ -2648,20 +2683,22 @@ static Ink speaker(float x,float y,float radius,const Frame &p) {
     c=c+Ink{1.f,.78f,.50f}*(ridge(r,cap+.11f)*(.23f+.82f*push));
     c=c+violet*(.10f*ridge(r-2.85f,2.1f)+(.23f+.38f*push)*ridge(r-cone,1.13f));
     Ink rim=mixInk(aqua,rose,.14f+.53f*p.colour);
-    c=c+rim*((.34f+.52f*blade+.12f*push)*ridge(r-wall,1.00f+.39f*p.thick));
+    c=c+rim*((.51f+.24f*blade+.11f*push)*ridge(r-wall,1.00f+.39f*p.thick));
     c=c+white*(ridge(r-wall,.84f)*(.18f*screw));
-    c=c+violet*((.11f+.26f*push+.23f*p.halo)*ridge(r-wall-.74f,2.56f));
+    c=c+violet*((.07f+.13f*push+.11f*p.halo)*ridge(r-wall-.74f,1.98f));
     // Four rotating segments make the speed and direction visible between kicks.
-    float sweep=ridge(r-(7.04f+.34f*p.zoom),1.04f);
-    c=c+mixInk(violet,aqua,blade)*(sweep*split*(.44f+.52f*blade));
-    c=c+white*((.14f+.76f*p.glint)*sweep*ridge(lowOf(u,v)-1.6f,1.15f));
-    c=c+Ink{1.f,.78f,.32f}*(.94f*gleam(x,y,p)*ridge(r-wall,.98f));
-    c=c+rim*(.053f*ridge(r-8.6f,3.8f)*(.60f+.40f*p.zoom));
-    // A clap lights four separated arcs just outside the speaker.
-    float arcs=ridge(r-(9.1f+1.42f*p.snap),1.20f)*smooth((3.92f-lowOf(u,v))*.74f);
-    c=c+Ink{1.f,.35f,.04f}*(.93f*p.snap*arcs);
+    float sweep=ridge(r-(6.91f+.08f*push),.94f);
+    c=c+mixInk(violet,aqua,blade)*(sweep*(.13f+split*(.30f+.16f*blade)));
+    c=c+white*((.11f+.55f*p.glint)*sweep*ridge(lowOf(u,v)-1.6f,1.15f));
+    c=c+Ink{1.f,.78f,.32f}*(.57f*gleam(x,y,p)*ridge(r-wall,.98f));
+    // A snare catches the four inlaid sections of the rim, without
+    // firing another wave or changing the silhouette of the speaker.
+    c=c+Ink{1.f,.35f,.04f}*(.51f*p.snap*screw*sweep);
+    // Keep a dark channel between the bezel and the new lip on the first frame.
+    c=c*(1.f-.98f*p.hit*smooth((radius-4.90f)*1.21f));
   }
-  if(radius>4.34f) return speakerWater(panelX,panelY,radius,p,c);
+  if(radius>6.15f && (p.wake[0].gain>0.f || p.wake[1].gain>0.f))
+    return speakerWater(radius,p,c);
   return c;
 }
 // Sześcian 4D. A single square is extruded along its normal and projected
