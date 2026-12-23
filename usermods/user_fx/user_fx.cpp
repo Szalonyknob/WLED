@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 5.0 PL. All thirteen effects share one music engine.
+// Infinity30 | 5.1 PL. All thirteen effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -1639,9 +1639,9 @@ struct Env {
   float weight, lead, sheen, visible, returnGlow, voxPhase;
   float noise, prevPunch, prevClap, prevAir;
   float impactMean, zoomPeak, zoom, clapEdge;
-  bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1, shapeTarget:1;
+  bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1, innerOpen:1;
 
-  uint8_t facet, strokePeak, strokeFloor;
+  uint8_t innerLight, strokePeak, strokeFloor;
   Wave pulse[2];
   float support, depth, emphasis, foundation;
   bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1, repeatHit:1;
@@ -1938,7 +1938,7 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
                        bool stable,bool kicked) {
   Expression& e=s.music;
   if(!s.awake || !stable) {
-    s.facet=s.shapeTarget=0;
+    s.innerLight=0; s.innerOpen=false;
     // Re-learn the balance of a new source. Keep the sky still in the dark.
     float oldPosition=e.drift;
     e=Expression{};
@@ -1988,16 +1988,15 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
   e.dimensional=track(e.dimensional,target,dt,10.4f,5.7f);
   if(e.dimensional<.001f && !target) e.dimensional=0.f;
 
-  // A second timbre can fold the spinning cube into an octahedron.
-  // Never change on a beat count. Hysteresis keeps a sustained timbre steady.
-  if(!s.seen || age>hold || e.dimensional<.65f) s.shapeTarget=0;
-  else if(kicked && s.zoomPeak>.52f) s.shapeTarget=0;
-  else if(e.voice>.48f && e.note>.48f && s.zoom<.23f && e.air<.63f) s.shapeTarget=1;
-  else if(s.snap>.70f && e.air>.34f && !kicked && e.voice>.20f) s.shapeTarget=1;
-  else if(e.voice<.12f && s.snap<.08f && e.low>.53f) s.shapeTarget=0;
-  const float goal=s.shapeTarget ? 1.f : 0.f;
-  const float next=track(s.facet*(1.f/255.f),goal,dt,6.6f,5.6f);
-  s.facet=next<.025f?0:(next>.975f?255:uint8_t(next*255.f+.5f));
+  // Only the cube uses this envelope. Require bass above the current
+  // melodic bed. Separate thresholds keep short gaps between kicks smooth.
+  const float bed=.43f*s.foundation+.36f*s.bass+.29f*e.low-.12f*e.voice-.05f*e.note;
+  if(!s.awake || bed<.305f || rest<.18f) s.innerOpen=false;
+  else if(bed>.487f && e.low>.47f) s.innerOpen=true;
+  const float innerGoal=s.innerOpen ? .53f+.47f*smooth((bed-.36f)*3.95f) : 0.f;
+  const float innerNext=track(s.innerLight*(1.f/255.f),innerGoal,dt,6.2f,4.4f);
+  s.innerLight=innerNext<.035f?0:(innerNext>.965f?255:uint8_t(innerNext*255.f+.5f));
+
 }
 // Separate opening and closing thresholds keep the LEDs dark between songs.
 // The gap after the last sound is long enough to finish the travelling rings.
@@ -2938,92 +2937,87 @@ static Ink speaker(float x,float y,float radius,const Frame &p) {
     return speakerWater(radius,p,c);
   return c;
 }
-// Sześcian 4D. A single square is extruded along its normal and projected
-// through a perspective camera. At zero depth both faces coincide exactly.
+// Sześcian 4D. Two square end faces and four persistent joining edges.
+// The melody turns the squares in opposite directions around their own
+// normals. Their radii never collapse. A sustained bass reveals a second,
+// separately projected cube with its own face visibility and palette.
 struct CubePoint {
   float x,y,z;
   Ink ink;
 };
 struct CubeMesh {
   CubePoint points[8];
-  float facing[3];
-  float unit, depth, fold, otherFace, rearX, rearOther;
+  float facing[3],unit,depth,inner,twist,attack;
 };
-static void projectCube(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h) {
-  // The bass can keep a strong extrusion open across successive kicks.
-  const float kickLift=s.music.dimensional;
-  const float extent=highOf(s.depth,kickLift);
-  const float depth=smooth((extent-.015f)*1.08f);
-  mesh.depth=depth;
-  // Collapse the two opposite X edges at y=-z. The y=z vertices form
-  // a square equator, whose other two sides appear as the poles close.
-  const float fold=smooth(s.facet*(1.f/255.f))*smooth((depth-.68f)*3.125f);
-  mesh.fold=fold;
-  const float belt=1.f-.2928932188f*fold;
-  const float side=float(w<h?w:h);
-  const float unit=side/30.f;
-  mesh.unit=unit;
-  // Tilting about the two local axes reveals three faces. The rotation in
-  // screen space follows the integrated musical speed, including reversals.
-  const float spin=sinf(1.43f*s.phase+.22f);
-  const float a=depth*(.77f+.41f*spin-fold*(.17f+.23f*spin));
-  const float nod=cosf(.87f*s.phase+.5f);
-  const float b=depth*(.49f+.13f*s.music.note+.17f*nod-
-                       fold*(.34f+.07f*s.music.note+.08f*nod));
-  const float cp=cosf(.78539816f*fold),sp=sinf(.78539816f*fold);
-  const float roll=s.phase*.62f+.12f*sinf(s.travel)+.16f*(s.music.voice-s.music.body);
-  const float ca=cosf(a),sa=sinf(a),cb=cosf(b),sb=sinf(b);
-  const float cr=cosf(roll),sr=sinf(roll);
-  const float motion=(.16f+.57f*s.lead+.26f*s.mid)*unit;
-  const float dx=motion*sinf(.89f*s.phase);
-  const float dy=motion*sinf(.53f*s.phase);
-  const float cx=(w-1)*.5f+dx,cy=(h-1)*.5f+dy;
+static inline float cubeImpact(const Env& s) {
+  // A distinct second zoom can start before the regular BPM gate reopens.
+  const float kick=s.hit*(.48f+.52f*s.zoomPeak);
+  return sat(highOf(highOf(kick,s.zoom),rollPulse(s,167.f)));
+}
+static void cubePose(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h,bool inside) {
+  const float unit=float(w<h?w:h)/30.f;
+  const float attack=cubeImpact(s);
+  // A small quiet square can open partway to sustained melody before
+  // the first drum. When the groove is present, preserve the volume.
+  const float phrase=smooth((s.music.note+.65f*s.music.voice-.37f)*2.1f);
+  const float body=highOf(s.depth,s.music.dimensional);
+  const float depth=inside?1.f:smooth((highOf(body,.56f*phrase)-.015f)*1.08f);
+  const float inner=inside?0.f:smooth(s.innerLight*(1.f/255.f))*smooth((depth-.72f)*3.58f);
+  const float opening=smooth((s.music.voice*.83f+.64f*s.music.note+.15f*s.chord-.33f)*2.06f);
+  const float twist=inside?0.f:depth*opening*(1.f-.86f*inner)*
+                 (.305f*quickSine(s.travel)+.055f*quickSine(s.voxPhase));
+  mesh.unit=unit; mesh.depth=depth; mesh.twist=twist; mesh.inner=inner; mesh.attack=attack;
+  // Pitch and yaw pull away from the screen diagonal when the core is
+  // visible. This keeps the near corner clear of the smaller wireframe.
+  const float sway=quickSine(1.43f*s.phase+.22f);
+  const float nod=quickCosine(.87f*s.phase+.50f);
+  const float a=inside ? .61f-.19f*nod :
+                depth*((.72f+.29f*sway)*(1.f-.78f*inner)+.136f*inner);
+  const float b=inside ? .44f+.09f*sway :
+                depth*((.46f+.10f*s.music.note+.14f*nod)*(1.f-.71f*inner)+.069f*inner);
+  const float roll=inside ? -.38f*s.phase+.23f*quickSine(s.travel) :
+                .56f*s.phase+.12f*quickSine(s.travel)+.16f*(s.music.voice-s.music.body);
+  const float ca=quickCosine(a),sa=quickSine(a),cb=quickCosine(b),sb=quickSine(b);
+  const float cr=quickCosine(roll),sr=quickSine(roll);
+  const float ct=quickCosine(twist),st=quickSine(twist);
   const float chroma=colourControl(id)/255.f;
-  const float voice=sat(s.mid*1.6f+.66f*s.chord)*chroma;
-  const float angle=s.hue+chroma*(.42f*s.chord+.44f*s.mid-.19f*s.bass);
-  constexpr float camera=6.9f;
-  const float cxView=camera*sa*cb;
-  const float cyView=camera*(sb*cp+ca*cb*sp);
-  const float czView=camera*(ca*cb*cp-sb*sp);
-  const float slope=(1.f-belt)/(1.f+belt);
-  const float lean=.5f*fold*(cyView-czView);
-  mesh.facing[0]=smooth((cxView+lean-1.f)*.64f);
-  mesh.otherFace=smooth((cxView-lean-1.f)*.64f);
-  mesh.facing[1]=smooth((cyView+slope*czView-1.f+slope)*.64f);
-  mesh.facing[2]=smooth((czView+slope*cyView-1.f+slope)*.64f);
-  mesh.rearX=smooth((-cxView+lean-1.f)*.64f);
-  mesh.rearOther=smooth((-cxView-lean-1.f)*.64f);
+  const float baseHue=135.f+40.743665f*(s.hue+chroma*(.35f*s.chord+.47f*s.mid-.21f*s.bass));
+  const float camera=(inside?8.6f:7.45f-1.10f*attack);
+  const float cxView=camera*sa*cb,cyView=camera*sb,czView=camera*ca*cb;
+  mesh.facing[0]=smooth((cxView-1.f)*.69f);
+  mesh.facing[1]=smooth((cyView-1.f)*.69f);
+  mesh.facing[2]=smooth((czView-depth)*.69f);
   float limit=1.f;
-  for(int i=0;i<8;i++) {
-    const bool pole=((i&2)!=0)!=((i&4)!=0);
-    const float x=(i&1?1.f:-1.f)*(pole ? 1.f-fold : 1.f);
-    const float yy=(i&2?1.f:-1.f)*(pole ? 1.f : belt);
-    const float zz=(i&4?depth:-depth)*(pole ? 1.f : belt);
-    const float y=yy*cp-zz*sp, z=zz*cp+yy*sp;
-    const float rx=x*ca-z*sa, rz=x*sa+z*ca;
-    const float ry=y*cb-rz*sb, tz=y*sb+rz*cb;
+  for(unsigned i=0;i<8;i++) {
+    const float x=i&1u?1.f:-1.f, y=i&2u?1.f:-1.f, sign=i&4u?1.f:-1.f;
+    const float xx=ct*x-st*sign*y, yy=ct*y+st*sign*x;
+    const float zz=sign*depth;
+    const float rx=xx*ca-zz*sa, rz=xx*sa+zz*ca;
+    const float ry=yy*cb-rz*sb, tz=yy*sb+rz*cb;
     const float q=camera/(camera-tz);
     const float px=(cr*rx-sr*ry)*q,py=(sr*rx+cr*ry)*q;
-    const float hue=132.f+angle*(256.f/tau)+10.f*x+5.f*y-23.f*z+
-                    voice*(24.f+13.f*sinf(s.travel+.9f*y));
+    const float hue=inside ? baseHue+101.f+6.f*x-9.f*y-7.f*zz :
+                    baseHue+8.f*x+5.f*y-19.f*zz+14.f*s.music.voice*quickSine(s.travel+y);
     Ink color;
     if(id==mode4D) {
       const uint32_t c=SEGMENT.color_from_palette(uint8_t(int(hue)),false,false,0);
       color={((c>>16)&255u)/255.f,((c>>8)&255u)/255.f,(c&255u)/255.f};
     } else {
-      color=mixInk({.045f,.84f,1.f},{1.f,.04f,.46f},.5f+.5f*sinf(hue*(tau/256.f)));
+      color=mixInk({.045f,.84f,1.f},{1.f,.04f,.46f},.5f+.5f*quickSine(hue*(tau/256.f)));
     }
     mesh.points[i]={px,py,tz,color};
     limit=highOf(limit,highOf(fabsf(px),fabsf(py)));
   }
-  // Leave room for the halo even when an accent arrives at maximum tilt.
-  const float margin=highOf(.6f,1.50f*unit)+highOf(fabsf(dx),fabsf(dy));
-  // A 10.5-pixel square grows into a cube with a ~15-pixel edge.
-  // Perspective and rotation add to its footprint. Keep every corner inside.
-  const float desired=unit*(5.25f+depth*(2.10f+.69f*s.zoom+.23f*s.hit+1.15f*fold)
-                            +1.11f*rollPulse(s,148.f));
-  const float size=lowOf(desired,highOf(.2f,.5f*side-margin)/limit);
+  const float cx=.50f*(w-1),cy=.50f*(h-1);
+  const float margin=highOf(.6f,(2.50f-1.00f*attack)*unit);
+  const float room=highOf(.18f,unit*15.f-margin);
+  const float desired=unit*(5.25f+depth*(1.38f+1.66f*inner)+attack*1.52f);
+  const float size=inside ? (2.79f+.28f*s.music.low+.42f*attack)*unit :
+                  lowOf(desired,room/limit);
   for(CubePoint& p:mesh.points) {p.x=cx+p.x*size; p.y=cy+p.y*size;}
+}
+static void projectCube(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h) {
+  cubePose(mesh,s,id,w,h,false);
 }
 // 30 x 30 fast path. Reuse an optional per-segment workspace, never
 // a global framebuffer. In a normal scene only the independent pixels
@@ -3043,25 +3037,7 @@ struct Surface {
     else SEGMENT.fill(BLACK);
   }
 };
-static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light,Surface surface=Surface{nullptr}) {
-  const int w=SEG_W,h=SEG_H;
-  CubeMesh mesh; projectCube(mesh,s,id,w,h);
-  const float d=mesh.depth, unit=highOf(.75f,mesh.unit);
-  const float gain=opacity*light.gain;
-  constexpr float halo=200.f/255.f;
-  const float aura=halo*(.48f+.46f*s.bass+.27f*s.sheen+.28f*s.returnGlow);
-  const float shine=sat(.47f*s.treble+.95f*s.spark+.48f*s.music.air+.23f*s.music.note);
-  // At maximum tilt the cube may already touch the crop margin.
-  // Thicken the illuminated edges even when further expansion is clipped.
-  const float core=(1.03f+.09f*d+.25f*sat(s.weight*1.35f)+.36f*rollPulse(s,148.f))*unit;
-  const float coreInv=1.f/(core*core), unitInv=1.f/(unit*unit);
-  const float radius=unit*(halo>.001f?3.32f:1.55f);
-  const float reach2=radius*radius;
-  const Ink white={.81f,.94f,1.f};
-  const Ink gold={1.f,.47f,.12f};
-  // Each segment is a rounded line with a soft halo. Max blending avoids
-  // bright knots where lines intersect. No second 30 x 30 buffer is needed.
-  auto plot=[&](int x,int y,Ink c) {
+static inline void cubePixel(Surface surface,int x,int y,Ink c) {
     const uint32_t old=surface.read(x,y);
     const uint32_t red=uint32_t(sat(c.r)*255.f+.5f);
     const uint32_t green=uint32_t(sat(c.g)*255.f+.5f);
@@ -3069,26 +3045,37 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light,Sur
     const uint32_t r0=(old>>16)&255u,g0=(old>>8)&255u,b0=old&255u;
     const uint32_t rgb=((red>r0?red:r0)<<16)|((green>g0?green:g0)<<8)|(blue>b0?blue:b0);
     if(rgb!=old) surface.put(x,y,rgb);
-  };
+}
+// Use the same segment canvas as the other effects. The inner outline
+// has a narrow stroke and the outer one keeps a broader, softer glow.
+static void cubeLines(const CubeMesh& mesh,const Env& s,float gain,bool inside,Surface surface) {
+  const int w=SEG_W,h=SEG_H;
+  const float d=mesh.depth,unit=highOf(.75f,mesh.unit);
+  const float attack=mesh.attack;
+  const float aura=inside?.21f:.33f+.14f*s.bass+.14f*s.sheen+.13f*attack;
+  const float shine=sat(.47f*s.treble+.95f*s.spark+.48f*s.music.air+.23f*s.music.note);
+  const float core=(inside?1.00f+.11f*attack:1.10f+.095f*s.weight+.145f*attack)*unit;
+  const float coreInv=1.f/(core*core), unitInv=1.f/(unit*unit);
+  const float radius=unit*(inside?1.99f:3.03f);
+  const float reach2=radius*radius;
+  const Ink white={.85f,.95f,1.f};
+  const Ink gold={1.f,.50f,.15f};
+  const float rear=inside?.09f:.103f-.076f*mesh.inner;
+  const float trail=(s.strokeAge<235u && s.pulse[0].level>0.f)?float(s.strokeAge)*(1.f/235.f):-1.f;
+  const float clang=inside?0.f:sat(.97f*s.snap+.28f*s.spark);
+  // The only legal edges differ in one of x,y,z (twelve per cube).
   for(int i=0;i<8;i++) {
     const CubePoint& p=mesh.points[i];
-    for(int ax=0;ax<4;ax++) {
-      const bool equator=ax==3;
-      const int bit=equator?6:1<<ax;
-      if((i&bit) || (d<=.002f && (ax==2 || !(i&4))) || (equator && mesh.fold<=.01f)) continue;
+    for(int ax=0;ax<3;ax++) {
+      const int bit=1<<ax;
+      if((i&bit) || (d<=.002f && (ax==2 || !(i&4)))) continue;
       const CubePoint& q=mesh.points[i|bit];
       float face=0.f;
-      if(equator) face=(i&1)?highOf(mesh.facing[0],mesh.otherFace):highOf(mesh.rearX,mesh.rearOther);
-      else {
-        const int half=(ax==1) ? ((i&4)?0:1) : ((i&2)?1:0);
-        if(ax!=0) face=(i&1) ? (half?mesh.facing[0]:mesh.otherFace) :
-                              (half?mesh.rearX:mesh.rearOther);
-        if(ax!=1 && (i&2)) face=highOf(face,mesh.facing[1]);
-        if(ax!=2 && (i&4)) face=highOf(face,mesh.facing[2]);
-      }
-      const float emerge=equator ? smooth(mesh.fold*1.50f) :
-          ((ax<2 && (i&4)) ? 1.f : smooth(d*3.4f));
-      const float strength=gain*emerge*(.18f+.82f*face);
+      if(ax!=0 && (i&1)) face=mesh.facing[0];
+      if(ax!=1 && (i&2)) face=highOf(face,mesh.facing[1]);
+      if(ax!=2 && (i&4)) face=highOf(face,mesh.facing[2]);
+      const float emerge=(ax<2 && (i&4))?1.f:smooth(d*3.4f);
+      const float strength=gain*emerge*(rear+(1.f-rear)*face);
       if(strength<.001f) continue;
       const float dx=q.x-p.x,dy=q.y-p.y;
       const float len2=dx*dx+dy*dy;
@@ -3102,7 +3089,11 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light,Sur
       const int hi=int(lowOf(float(us-1),floorf(highOf(u0,u0+du)+radius)));
       const float shortRadius=radius*sqrtf(len2)/fabsf(du);
       const float invDu=1.f/du;
-      const float sweep=.5f+.5f*sinf(s.voxPhase+.81f*i+1.15f*ax);
+      const float sweep=.5f+.5f*quickSine(s.voxPhase+.81f*i+1.15f*ax);
+      const float silver=(inside?.10f:.18f)+.12f*attack;
+      const float gleam=sat(s.lead+.60f*s.music.voice)*.51f;
+      const float slide=ax==2 && !inside ? trail:-1.f;
+      const float heat=clang*(ax==2?.61f:.12f);
       for(int u=lo;u<=hi;u++) {
         const float rel=u-u0;
         const float mid=v0+dv*sat(rel*invDu);
@@ -3115,20 +3106,63 @@ static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light,Sur
           if(r2>reach2) continue;
           const float r=r2*unitInv;
           const float body=sat(1.f-r2*coreInv);
-          const float shineLine=sat(1.f-r*1.32f);
-          const float glow1=sat(1.f-r*.162f),glow2=sat(1.f-r*.092f);
-          const float glow=aura*(.39f*glow1*glow1+.18f*glow2*glow2);
-          const float level=strength*(.94f+.13f*(p.z+(q.z-p.z)*t));
+          const float tail=sat(1.f-r*(inside?.25f:.11f));
+          const float glow=aura*.62f*tail*tail;
+          const float level=strength*(.94f+.12f*(p.z+(q.z-p.z)*t));
           const float tip=smooth((fabsf(t-.5f)-.36f)*7.15f);
-          const float gleam=sat(s.lead+.60f*s.music.voice)*ridge(t-sweep,.205f);
-          const Ink color=mixInk(p.ink,q.ink,t)+gold*(s.snap*(ax==2?.65f:.18f));
-          const Ink ink=color*(1.04f*body*body+glow)+
-                         white*(shineLine*(.28f+.50f*gleam)+body*tip*(.13f+.69f*shine));
-          plot(vertical?v:u,vertical?u:v,ink*level);
+          const float surge=slide<0.f?0.f:ridge(t-slide,.26f);
+          const float line=sat(1.f-r*1.41f);
+          const Ink color=mixInk(p.ink,q.ink,t)+gold*heat;
+          const Ink ink=color*(1.13f*body*body+glow)+
+                         white*(line*(silver+gleam*ridge(t-sweep,.195f))+
+                                body*(tip*(.08f+.73f*shine)+.81f*surge));
+          cubePixel(surface,vertical?v:u,vertical?u:v,ink*level);
         }
       }
     }
   }
+}
+// A fast second hit sends one illuminated square through the solid.
+// These four vertices always sit on the four existing depth edges.
+static void echoSquare(const CubeMesh& m,const Env& s,float gain,Surface surface) {
+  if(!s.tandem || !s.repeatHit || s.strokeAge>=205u || m.depth<.55f) return;
+  const float t=.09f+.89f*float(s.strokeAge)*(1.f/205.f);
+  const float level=gain*(1.f-smooth((t-.53f)*2.3f))*(1.f-m.inner)*
+                    (.66f+.32f*s.pulse[0].level);
+  if(level<.024f) return;
+  const float width=highOf(.77f,m.unit*.94f);
+  const float inv=1.f/(width*width);
+  for(unsigned i=0;i<4;i++) {
+    const unsigned j=i^((i==0 || i==3)?1u:2u);
+    const auto& a=m.points[i];const auto& b=m.points[i+4];
+    const auto& c=m.points[j];const auto& d=m.points[j+4];
+    const float x=a.x+(b.x-a.x)*t,y=a.y+(b.y-a.y)*t;
+    const float dx=c.x+(d.x-c.x)*t-x,dy=c.y+(d.y-c.y)*t-y;
+    const int steps=1+int(highOf(fabsf(dx),fabsf(dy))*1.45f);
+    const float step=1.f/steps;
+    const Ink color=mixInk(mixInk(a.ink,b.ink,t),{.77f,.97f,1.f},.53f)*level;
+    for(int k=0;k<=steps;k++) {
+      const float xx=x+dx*(step*k),yy=y+dy*(step*k);
+      for(int iy=int(ceilf(yy-width));iy<=int(yy+width);iy++) {
+        if(unsigned(iy)>=unsigned(SEG_H)) continue;
+        for(int ix=int(ceilf(xx-width));ix<=int(xx+width);ix++) {
+          if(unsigned(ix)>=unsigned(SEG_W)) continue;
+          const float w=1.f-((xx-ix)*(xx-ix)+(yy-iy)*(yy-iy))*inv;
+          if(w>.01f) cubePixel(surface,ix,iy,color*w);
+        }
+      }
+    }
+  }
+}
+static void draw4D(const Env& s,uint8_t id,float opacity,const Colour& light,Surface surface=Surface{nullptr}) {
+  CubeMesh mesh; projectCube(mesh,s,id,SEG_W,SEG_H);
+  const float gain=opacity*light.gain;
+  if(mesh.inner>.045f && SEG_W>=18 && SEG_H>=18) {
+    CubeMesh little;cubePose(little,s,id,SEG_W,SEG_H,true);
+    cubeLines(little,s,gain*(.85f+.12f*s.music.low)*mesh.inner,true,surface);
+  }
+  echoSquare(mesh,s,gain,surface);
+  cubeLines(mesh,s,gain,false,surface);
 }
 // Two helices, evaluated on 41 transverse sections of the 30-pixel grid.
 // 984 bytes of scratch, local to the current frame. No per-pixel sines,
