@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 4.9 PL. All thirteen effects share one music engine.
+// Infinity30 | 5.0 PL. All thirteen effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -3906,7 +3906,7 @@ static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
     }
   }
 }
-// 4.8 studio. Two independent, stateful modes live outside the automatic
+// 5.0 studio. Two independent, stateful modes live outside the automatic
 // mix. They share the exact same onset detector and use only segment RAM.
 // All marks and particles use a logical 30 x 30 canvas (including previews).
 struct Tint30 { uint8_t r,g,b; };
@@ -3937,6 +3937,25 @@ static inline void glow30(Page30& page,int x,int y,Tint30 c,int q) {
 }
 static void present30(const Page30& page,unsigned light) {
   const int cols=SEG_W, rows=SEG_H;
+  // On smaller matrices a single new star must not fall through a gap
+  // in nearest-neighbour sampling. Keep the brightest source per cell.
+  if(cols<30 || rows<30) {
+    for(int y=0;y<rows;y++) {
+      const int top=(y*30)/rows, bottom=((y+1)*30+rows-1)/rows;
+      for(int x=0;x<cols;x++) {
+        const int left=(x*30)/cols, right=((x+1)*30+cols-1)/cols;
+        Tint30 v{}; unsigned bright=0;
+        for(int j=top;j<bottom;j++) for(int i=left;i<right;i++) {
+          const auto &z=page.px[j*30+i];
+          const unsigned weight=2u*z.r+3u*z.g+z.b;
+          if(weight>bright) { bright=weight; v=z; }
+        }
+        const unsigned r=(v.r*light+128u)>>8,g=(v.g*light+128u)>>8,b=(v.b*light+128u)>>8;
+        SEGMENT.setPixelColorXY(x,y,(r<<16)|(g<<8)|b);
+      }
+    }
+    return;
+  }
   for(int y=0;y<rows;y++) {
     const int offset=30*(rows==30?y:((60*y+30)/(2*rows)));
     for(int x=0;x<cols;x++) {
@@ -3958,19 +3977,54 @@ static uint32_t turn30(uint32_t &seed,unsigned colour) {
 }
 static bool mark30(const Env& s) { return s.strokeAge==0 && s.pulse[0].level>0.f; }
 
-// Muzyka maluje. The sky, peak heights, reflection, temperature and
-// stars grow out of the input. Actual RGB pigments live in the segment.
-// No fade pass. A fresh stroke changes only its own few coordinates.
+// 5.0. A segment remembers the spectral balance and the density of real
+// attacks. Quiet gaps never consume paint or growth. No timed scene lists.
+enum Realm30 : uint8_t { Lake30, Pine30, Port30, Glass30, Silk30 };
+struct Ear30 {
+  float bass, lowMid, centre, bright, hits, time, vote;
+  uint8_t scene, proposal;
+};
+static inline float tempo30() {
+  const float v=SEGMENT.speed*(1.f/96.f);
+  return .22f+.78f*v*v*v;
+}
+static void hear30(Ear30& h,const Env& s,const Bands& b,float dt) {
+  const float mix=dt/fminf(h.time+dt,3.8f);
+  h.time=fminf(24.f,h.time+dt);
+  const float bottom=fmaxf(b.sub,.84f*b.low);
+  const float centre=.61f*b.body+.64f*b.vocal;
+  const float top=.77f*b.crack+.94f*fmaxf(b.air,.74f*b.top);
+  h.bass+=(bottom-h.bass)*mix;
+  h.lowMid+=(b.bodyLow-h.lowMid)*mix;
+  h.centre+=(centre-h.centre)*mix;
+  h.bright+=(top-h.bright)*mix;
+  h.hits=fminf(1.7f,h.hits*(1.f-dt*.42f)+(mark30(s)?.215f:0.f));
+  // Compare averages, so a single clap or isolated bass transient cannot
+  // replace a landscape. A broader spectrum favours a mountain lake.
+  const float bass=h.bass, lo=h.lowMid, mid=h.centre, high=h.bright;
+  uint8_t theme=Lake30;
+  if(high>.59f*(bass+mid)+.16f*lo+.012f) theme=Silk30;
+  else if(bass>.91f*mid+.04f && h.hits>.64f && bass+.60f*lo>1.55f*mid) theme=Glass30;
+  else if(mid>.82f*bass+.28f*lo+.008f) theme=Pine30;
+  else if(bass>1.40f*mid+.09f*lo+.026f) theme=Port30;
+  if(theme!=h.proposal) { h.proposal=theme; h.vote=0.f; }
+  h.vote=fminf(24.f,h.vote+dt);
+  if(h.time<2.6f || h.vote>3.1f) h.scene=theme;
+}
+
+// The canvas is the only persistent picture. Each column has a 30-bit
+// mask of fresh pixels. Finishing a coat never clears RGB or restarts time.
 struct Landscape30 {
   Page30 canvas;
-  uint32_t seed;
-  float pigment, clearSky, surf, tone, warmth;
-  uint16_t skyLine, surfLine, inkLine, starLine;
+  Ear30 ear;
+  uint32_t seed, mask[30];
+  float flow, tone, warmth;
+  uint16_t pos;
   uint8_t farY[30],nearY[30],stars[30],sunX,sunY,offset;
-  uint8_t tintSky[30],tintLake[30];
-  float northern,form;
-  uint8_t arc[30],power[30],strokeX,peakX;
-  bool ready,layer;
+  uint8_t arc[30],power[30],blocks[10],beam[5],shape,mirror;
+  uint8_t kind,sketch,budget,hand,wetX,wetY,priority[225];
+  bool ready,layer,chosen;
+  float roll,fold;
 };
 static void geography30(Landscape30& a, const Bands& b) {
   a.ready=true;
@@ -3981,6 +4035,10 @@ static void geography30(Landscape30& a, const Bands& b) {
   a.offset=uint8_t((n>>7)%30u);
   const int topL=5+(n>>23)%3,topR=6+(n>>13)%4;
   a.warmth=.48f; a.tone=.49f;
+  a.mirror=(n>>14)&1;
+  a.shape=uint8_t((n>>2)%4u);
+  a.roll=.25f*(a.shape-1);
+  a.fold=.25f*(int((n>>13)&7u)-3);
   for(int x=0;x<30;x++) {
     unsigned v=turn30(a.seed,b.bins[x%16]);
     const int l=topL+(int(fabsf(float(x-left)))*9+3)/10;
@@ -3988,16 +4046,18 @@ static void geography30(Landscape30& a, const Bands& b) {
     int crest=l<r?l:r;
     if(v%8==1) crest++;
     if(v%8==2) crest--;
-    // Keep both flanks apart in the centre. Leave room for the sun.
     const int dx=int(fabsf(float(x-a.sunX)));
     if(dx<6 && crest<int(a.sunY)+5-dx/2) crest=int(a.sunY)+5-dx/2;
     a.farY[x]=uint8_t(limit30(crest,4,16));
-    a.arc[x]=4;
+    a.arc[x]=uint8_t(5+int(2.4f*quickSine(x*.28f+a.fold)));
+    a.power[x]=uint8_t(76+(v>>7)%83u);
     int nearLine=17-int(fabsf(float(x-a.sunX))*.36f+((v>>9)%8)*.16f);
     a.nearY[x]=uint8_t(limit30(nearLine,a.farY[x]+1,17));
-    a.stars[x]=255;
-    a.tintSky[x]=a.tintLake[x]=128;
+    a.stars[x]=(v%4u==0)?uint8_t((v>>14)%7u):255;
+    if(x<10) a.blocks[x]=uint8_t(8+((v>>8)%9u));
+    if(x<5) a.beam[x]=uint8_t(4+(v>>12)%5u);
   }
+  a.flow=1.f;
 }
 static Tint30 landscapeInk(const Landscape30& a,int x,int y,int warmth,unsigned salt) {
   const int dx=x-int(a.sunX), dy=y-int(a.sunY);
@@ -4055,189 +4115,281 @@ static Tint30 landscapeInk(const Landscape30& a,int x,int y,int warmth,unsigned 
   }
   return sky;
 }
-static void touch30(Landscape30& a,int x,int y,int pressure,unsigned salt) {
-  const int mix=y>=18?a.tintLake[x]:a.tintSky[x];
-  const Tint30 next=landscapeInk(a,x,y,mix,salt);
-  auto &z=a.canvas.px[30*y+x];
-  if((z.r|z.g|z.b)==0) z=next;
-  else z=blend30(z,next,pressure);
+// Moonlight, three banks of pines, a path of reflected light on a stream.
+static Tint30 forestInk30(const Landscape30& a,int x,int y,int hue,unsigned grain) {
+  const int dx=x-int(a.sunX), dy=y-7;
+  const int d2=dx*dx+dy*dy;
+  Tint30 fog=blend30({9,193,166},{102,53,208},hue);
+  Tint30 c=blend30({5,5,45},fog,limit30(y*13+86-d2,0,218));
+  if(a.stars[x]==y) c={153,223,248};
+  if(d2<21) {
+    const int inner=(dx-2)*(dx-2)+(dy+2)*(dy+2);
+    c=inner<15?blend30(c,{6,21,65},123):blend30({252,243,156},{122,250,255},hue/2);
+  }
+  if(y>11 && y>=12+(a.farY[x]-9)/3)
+    c=blend30({14,29,100},{10,126,133},(y-10)*24);
+  if(y>=18) {
+    const int h=y-18;
+    const int offset=int((2.f+h*.33f)*quickSine(.64f*h+a.fold));
+    const int dist=int(fabsf(float(dx-offset)));
+    const int width=1+int(.38f*h);
+    c=blend30({1,11,26},{6,101,92},int(grain%73));
+    if(dist<=width) {
+      c=blend30({4,72,177},{28,234,217},limit30(227-33*dist+int(grain%71)-9*h,0,239));
+      if((h==1 || h==5 || h==9) && dist<=width/2) c={131,253,216};
+    }
+    else if(dist==width+1) c={15,144,122};
+    else if(grain%19u==0) c=blend30({170,242,65},{254,93,158},hue);
+  }
+  // Each cone gets its own height. Keep the centre clear for the moon.
+  for(int n=0;n<3;n++) {
+    const int side=dx<0?-1:1;
+    const int trunk=(n==0?8:(n==1?4:1));
+    const int tx=side<0 ? trunk : 29-trunk;
+    const int top=(n==0?11:(n==1?7:2)) + int(a.beam[(n+(side>0?2:0))%5])-6;
+    const int floor=18+n*4;
+    int j=y-top;
+    if(j<0 || y>floor) continue;
+    int r=int(fabsf(float(x-tx)));
+    int w=(j+1)/4+((j%4)==2 && j>2?1:0);
+    if(w>n+2) w=n+2;
+    if(y>=floor-2) w=0;
+    if(r>w) continue;
+    c= n==2 ? Tint30{1,4,22} : (n==1 ? Tint30{3,15,51}:Tint30{4,41,68});
+    if((x-tx)*side<=0 && r==w && (y<floor-3) && ((j&3)!=0))
+      c=blend30({6,158,138},{54,64,197},hue);
+    if(y>top+6 && r>0 && grain%23==1) c={255,152,42};
+  }
+  return c;
+}
+// Buildings also change their heights as low notes accumulate.
+static Tint30 cityInk30(const Landscape30& a,int x,int y,int hue,unsigned grain) {
+  const int tx=x/3,u=x%3;
+  const int skyline=tx==3?5:(tx==6?7:a.blocks[tx]);
+  const int dx=x-20,dy=y-7;
+  const int dist=dx*dx+dy*dy;
+  const Tint30 neon=blend30({255,28,102},{255,132,21},hue);
+  const Tint30 lamp=((tx+a.shape)%3)?blend30({5,193,248},{249,31,168},hue):Tint30{255,142,32};
+  if(y>=21) {
+    const int h=y-21;
+    const int r=int(grain%7u);
+    const int shine=(h==0?186:(r<2?14:r*31-h*8));
+    Tint30 water=blend30({3,6,36},{12,31,90},210-h*21);
+    return blend30(water,u==0 && r>4?neon:lamp,shine);
+  }
+  Tint30 c=blend30({5,3,33},neon,limit30(9*y+45-dist/2,0,227));
+  if(a.stars[x]==y) c={159,163,232};
+  if(dist<22) c=blend30({255,225,99},neon,limit30(118+dy*29,0,255));
+  if(y>13+(a.farY[x]>>2)) c={27,16,81};
+  if(y>=skyline) {
+    c=u==2?Tint30{2,3,18}:Tint30{8,10,46};
+    if(y==skyline) c=scale30(lamp,u==0?197:72);
+    if(y>skyline+1 && u!=2 && (grain%5u)<2u && (y+tx)%3!=0)
+      c=scale30(lamp,112+int((grain>>5)%132u));
+    if(tx==3 && !u && y<19) c=blend30({53,205,252},{255,65,194},hue/2);
+    if(y==20) c=(grain&1u)?lamp:Tint30{5,21,44};
+  } else if((tx==3 || tx==6) && u==1 && y+3>=skyline)
+    c= y+3==skyline ? Tint30{255,43,47}:Tint30{101,96,164};
+  return c;
+}
+// Two kinds of abstraction: faceted glass around a dark centre and veins
+// of turquoise, violet and gold carried along a bent interference pattern.
+static Tint30 freeInk30(const Landscape30& a,int x,int y,int hue,int style) {
+  const float dx=x-14.5f, dy=y-14.5f;
+  if(style==Glass30) {
+    const float u=fabsf(dx*quickCosine(a.roll)+dy*quickSine(a.roll));
+    const float v=fabsf(dy*quickCosine(a.roll)-dx*quickSine(a.roll));
+    float l=fmaxf(u,v),m=fminf(u,v);
+    const float face=fabsf(l-1.72f*m);
+    const float r=l+.33f*m;
+    const float band=fabsf(r-8.f+.55f*a.fold)-.56f*face;
+    const Tint30 flint=blend30({23,79,253},{255,42,115},hue);
+    const Tint30 brass=blend30({16,251,235},{255,175,21},hue);
+    const Tint30 edge=blend30({10,177,242},{251,33,194},hue/2);
+    Tint30 c={6,3,33};
+    if(r>2.6f && r<15.f) {
+      const float k=sat((10.f-face)*.12f);
+      c=blend30({9,6,56},u>v?flint:edge,int(125.f*k));
+      if(band<-.7f) c=blend30(c,u>v?brass:flint,int(73.f+115.f*k));
+      if(band>1.f && band<3.f && m>2.f) c=blend30(c,{58,12,135},172);
+      if(fabsf(band)<.65f) c=brass;
+      if(fabsf(l-2.22f*m)<.53f && r<12.5f) c={50,229,255};
+      if(fabsf(r-3.85f)<.6f) c={255,149,51};
+      if(m<.81f && r>5.f) c=scale30(edge,199);
+    }
+    if(fabsf(l-m)<.85f && r>10.f) c=blend30({111,43,222},{255,36,86},hue);
+    if(fabsf(r-15.5f)<.56f && m>1.f) c=brass;
+    if(r<1.6f) c={255,244,148};
+    return c;
+  }
+  const float t=quickSine(.145f*dx+.102f*dy+a.roll);
+  const float f=dy*.38f+.11f*dx+2.29f*t+1.82f*quickSine(.28f*dx-.14f*dy+a.fold+1.05f*t);
+  const float z=quickSine(f)+.38f*quickCosine(1.7f*t-.46f*dx+.21f*dy);
+  const Tint30 cool=blend30({1,237,188},{30,116,249},hue);
+  const Tint30 rose=blend30({153,25,244},{255,36,102},hue);
+  Tint30 c=blend30({6,3,38},z<0?rose:cool,int(178.f*sat((fabsf(z)-.22f)*1.6f)));
+  if(z>.11f) c=blend30(c,{6,48,140},int(135.f*sat(.4f+quickSine(f*2.35f-.5f*dy))));
+  c=blend30(c,cool,int(229.f*ridge(z-.42f,.27f)));
+  c=blend30(c,{255,138,52},int(255.f*ridge(z+.08f,.23f)));
+  c=blend30(c,{255,193,206},int(193.f*ridge(z+.8f,.17f)));
+  return c;
+}
+static Tint30 ink30(const Landscape30& a,int x,int y,int hue) {
+  unsigned n=(unsigned(y*30+x+233)+a.offset*177u)*2654435761u;
+  n^=n>>13;
+  if(a.mirror) x=29-x;
+  switch(a.kind) {
+    case Lake30: return landscapeInk(a,x,y,hue,n);
+    case Pine30: return forestInk30(a,x,y,hue,n);
+    case Port30: return cityInk30(a,x,y,hue,n);
+    default: return freeInk30(a,x,y,hue,a.kind);
+  }
+}
+// Four priority values per byte. This is a sketch of the order of the
+// brush marks, not a second canvas. Update only one column per frame.
+static void sketch30(Landscape30& a) {
+  const int x=a.sketch++;
+  for(int y=0;y<30;y++) {
+    Tint30 col=ink30(a,x,y,139);
+    const int mx=col.r>col.g?col.r:col.g;
+    const int v=col.b>mx?col.b:mx;
+    const int key=(v>=171?3:(v>=99?2:(v>=51?1:0)));
+    const int i=y*30+x;
+    const int shift=(i&3)*2;
+    a.priority[i>>2]=uint8_t((a.priority[i>>2]&~(3u<<shift))|(unsigned(key)<<shift));
+  }
+}
+// Luminous contours lead. Bass steers the brush towards the foreground,
+// melody the middle, treble the upper sky. A fixed per-pixel score keeps
+// each visit unique, even when the soundtrack changes mid-layer.
+static void daub30(Landscape30& a,const Env& s,unsigned v,bool beat,bool melody,bool tick) {
+  if(a.pos==900) {
+    memset(a.mask,0,sizeof(a.mask));
+    a.layer=true; a.pos=0;
+    a.fold=.50f*a.fold+1.28f*(a.ear.centre-a.ear.bass)+.2f*(a.tone-.5f);
+    a.roll=.6f*a.roll+.8f*(a.warmth-.5f);
+    a.sketch=0;
+  }
+  const int aim=beat?23:(melody?13:(tick?4:limit30(14+int(9.f*(s.music.low-s.music.air)),2,27)));
+  const int target=aim/10;
+  int pick=-1,best=-4000;
+  const bool wander=beat || melody || tick || (v&7u)==0;
+  // Examine a short run of nearby columns. If they have all been used,
+  // keep walking to the next one with room. 900 small comparisons worst case.
+  const int first=wander?int((v>>3)%30u):int(a.wetX);
+  const int count=a.pos<10?30:(wander?9:5);
+  for(int n=0;n<30;n++) {
+    const int x=(first+30+((n&1)?-(n+1)/2:n/2))%30;
+    const uint32_t done=a.mask[x];
+    if(done==0x3fffffffu) continue;
+    for(int y=0;y<30;y++) {
+      if(done & (1u<<y)) continue;
+      const int i=30*y+x;
+      const int light=(a.priority[i>>2]>>((i&3)*2))&3;
+      const int dist=int(fabsf(float(x-a.wetX))+fabsf(float(y-a.wetY)));
+      const int score=light*26+int(((v+unsigned(37231*i))>>6)&15u)
+                -(wander?int(fabsf(float(y-aim))):dist*2)
+                +(wander && target==y/10?7:0)+(dist<=1?14:0);
+      if(score>best) { best=score; pick=i; }
+    }
+    if(n>=count-1 && pick>=0) break;
+  }
+  if(pick<0) return;
+  const int x=pick%30, y=pick/30;
+  a.mask[x]|=1u<<y;
+  a.pos++;
+  a.wetX=uint8_t(x); a.wetY=uint8_t(y);
+  const int hue=limit30(int(37+173*a.warmth+43*a.tone),12,245);
+  Tint30 color=ink30(a,x,y,hue);
+  if(beat && y>17) color=scale30(color,296);
+  if(tick && y<11) color=blend30(color,{125,218,251},24);
+  auto &z=a.canvas.px[pick];
+  z=(z.r|z.g|z.b)?blend30(z,color,211):color;
 }
 static void paint30(Landscape30& a,const Env& s,const Bands& b,float dt,bool sounding) {
-  if(sounding && !SEGMENT.check1) {
-    if(!a.ready) geography30(a,b);
-    const auto &e=s.music;
-    const bool stroke=mark30(s);
-    const bool melody=s.lastChord==s.last, spark=s.lastSpark==s.last || s.lastSnap==s.last;
+  if(sounding && dt>0.f && !SEGMENT.check1) {
+    if(!a.ready) {
+      geography30(a,b);
+      a.wetX=a.sunX; a.wetY=a.sunY;
+      a.kind=Lake30;
+    }
+    const Expression &e=s.music;
+    const bool beat=mark30(s),mid=s.lastChord==s.last,high=s.lastSpark==s.last || s.lastSnap==s.last;
+    hear30(a.ear,s,b,dt);
     const unsigned note=note30(b);
     const unsigned v=turn30(a.seed,note);
-    const float hue=sat(.56f+1.62f*e.low+.26f*e.body-1.42f*e.note-1.15f*e.voice-.45f*e.air);
-    a.warmth=track(a.warmth,hue,dt,2.1f,2.1f);
-    if(stroke || melody || spark) a.tone=.68f*a.tone+.32f*(float((v>>12)&255u)/255.f);
-    const float tint=sat(1.37f*a.warmth+.55f*a.tone-.46f);
-    // Bass draws both silhouettes from the valley out. An extra kick adds
-    // a separate bright stroke on the water even if both arrive very fast.
-    a.pigment+=dt*(2.5f*s.energy+5.0f*e.low+1.5f*e.note)+(stroke?2.45f:0.f);
-    while(a.pigment>=1.f) {
-      a.pigment-=1.f;
-      const int k=a.inkLine%30;
-      const int x=(int(a.sunX)+(k%2?-(k+1)/2:k/2)+30)%30;
-      a.inkLine=uint16_t((a.inkLine+1u)%900u);
-      a.tintSky[x]=uint8_t(26+204*tint);
-      for(int y=a.farY[x];y<=17;y++) touch30(a,x,y,135,v+unsigned(y)*53u);
-      touch30(a,x,18,142,v);
+    const float tone=sat(.49f+.94f*e.low+.42f*e.body-.55f*e.note-.47f*e.voice-.37f*e.air);
+    a.warmth=track(a.warmth,tone,dt,.62f,.62f);
+    if(beat || mid || high) a.tone+=.16f*(float((v>>14)&255u)/255.f-a.tone);
+    if(beat) a.budget|=1u;
+    if(mid) a.budget|=2u;
+    if(high) a.budget|=4u;
+    // Once a subject is established, wait for a sustained change, then
+    // paint into the old picture. Every previous pixel remains visible
+    // until the brush explicitly revisits it.
+    if(a.kind!=a.ear.scene && ((!a.chosen && (a.ear.vote>.22f || a.pos==0)) || a.ear.vote>11.f)) {
+      a.kind=a.ear.scene; a.sketch=0;
+      a.fold=1.5f*(a.ear.centre-a.ear.bass)+.4f*(a.tone-.5f);
+      a.roll=1.16f*(a.warmth-.5f);
     }
-    // With a full scene, reshape one mountain column per new kick using
-    // adjacent slopes and the current bass-to-melody balance. Repair only
-    // the two rows around the old skyline. Keep every other mark in place.
-    if(a.layer && stroke) {
-      const int x=(a.peakX+a.offset)%30;
-      a.peakX=uint8_t((a.peakX+1)%30);
-      const int dist=int(fabsf(float(x-a.sunX)));
-      if(dist>5) {
-        const int before=a.farY[x];
-        const int adj=(int(a.farY[x>0?x-1:0])+int(a.farY[x<29?x+1:29])+1)/2;
-        const int aim=limit30(10-int(4.3f*e.low+1.9f*e.body-2.7f*e.note)+
-                           (x<2 || x>27?3:(dist<9?2:0)),4,12);
-        const int goal=limit30((adj+aim+1)/2,adj-1,adj+1);
-        a.farY[x]=uint8_t(limit30(before+(goal>before?1:(goal<before?-1:0)),4,a.nearY[x]-1));
-        a.tintSky[x]=uint8_t(16+225*tint);
-        touch30(a,x,before,256,v);
-        touch30(a,x,a.farY[x],256,v);
+    if(a.ear.time>=2.6f) a.chosen=true;
+    if(a.sketch<30) sketch30(a);
+    if(a.kind==Lake30 && (beat||high||mid)) {
+      const int at=int((v>>8)%30u);
+      a.power[at]=cap30(48+int(116*e.note+75*e.air+49*e.voice));
+      if(high) a.stars[at]=uint8_t((v>>13)%unsigned(limit30(int(a.farY[at])-2,1,7)));
+    }
+    if(a.kind==Port30 && beat) {
+      const int z=(v>>12)%10u;
+      a.blocks[z]=uint8_t(limit30(int(16-6*e.low-2*e.body)+int((v>>17)%3u),8,16));
+    }
+    // A quick first glimmer, then individual marks earned by the music.
+    const float flow=.41f*s.energy+.49f*e.swell+.30f*e.note+.19f*e.voice+.12f*e.air;
+    const float events=(beat?.12f:0.f)+(mid?.038f:0.f)+(high?.031f:0.f);
+    const bool firstLight=!a.pos && !a.layer;
+    a.flow+=tempo30()*(dt*flow+events)*((a.pos<32u && !a.layer)?1.8f:1.f);
+    if(firstLight || a.sketch==30) {
+      for(unsigned j=0;j<4 && a.flow>=1.f;j++) {
+        a.flow-=1.f;
+        unsigned what=0;
+        for(unsigned n=0;n<3 && a.budget;n++) {
+          const unsigned candidate=1u<<a.hand;
+          a.hand=uint8_t((a.hand+1)%3u);
+          if(a.budget&candidate) { what=candidate; break; }
+        }
+        a.budget=uint8_t(a.budget&~what);
+        daub30(a,s,v^unsigned(31971*j),what==1u,what==2u,what==4u);
+        if(firstLight || a.sketch<30) break;
       }
     }
-    // Midrange opens the disk in horizontal sweeps and paints the sky
-    // in successive, selectively overpainted rows. No reset at a song gap.
-    a.clearSky+=dt*(16.f*s.energy+25.f*e.note+21.f*e.voice+9.f*e.low)+(melody?4.f:0.f);
-    while(a.clearSky>=1.f) {
-      a.clearSky-=1.f;
-      const int k=a.skyLine;
-      int x,y;
-      if(k<99) {
-        const int row=k/11;
-        x=int(a.sunX)+((row&1)?5-k%11:k%11-5);
-        y=int(a.sunY)+(row&1?-(row+1)/2:row/2);
-      } else {
-        const int row=(k-99)/30;
-        x=(row%2)?29-(k-99)%30:(k-99)%30;
-        y=17-row;
-      }
-      a.skyLine=k==638?99:uint16_t(k+1);
-      a.tintSky[x]=uint8_t(16+225*tint);
-      if(y<a.farY[x] && (k>=99 || (x-a.sunX)*(x-a.sunX)+(y-a.sunY)*(y-a.sunY)<=21))
-        touch30(a,x,y,166,v);
-      if(k==562) a.layer=true;
-    }
-    a.surf+=dt*(10.f*s.energy+10.f*e.low+6.f*e.body+5.f*e.air)+(stroke?6.f:0.f);
-    while(a.surf>=1.f) {
-      a.surf-=1.f;
-      const int k=a.surfLine;
-      const int y=18+(k/30);
-      const int x=(y&1)?29-k%30:k%30;
-      a.surfLine=uint16_t((k+1)%360);
-      a.tintLake[x]=uint8_t(15+232*tint);
-      touch30(a,x,y,162,v);
-    }
-    if(stroke) {
-      const int row=19+(v>>10)%11u;
-      const int side=s.warmFront?-1:1;
-      int x=a.sunX+side*int((v>>4)%4u);
-      for(int f=-1;f<=1;f++) {
-        auto &z=a.canvas.px[30*row+x+f];
-        z=blend30(z,blend30({29,211,246},{255,120,31},int(tint*255.f)),f?111:236);
-      }
-    }
-    // After the skyline is complete, the next phrases paint new curtains.
-    // Successive brush widths depend on the notes. Pigments stay until
-    // the next stroke in that column, including during a long silence.
-    if(a.layer) {
-      a.northern+=dt*(2.5f*e.note+4.1f*e.voice+2.6f*e.air)+(melody?.81f:0.f)+(spark?.59f:0.f);
-      while(a.northern>=1.f) {
-        a.northern-=1.f;
-        const int x=a.strokeX;
-        const int prev=x>0?x-1:0;
-        a.form=wrap(a.form+.15f+.32f*(e.note+e.voice),tau);
-        int height=4+int(2.6f*quickSine(a.form)+1.85f*e.voice-e.low);
-        const int h=a.arc[prev];
-        a.arc[x]=uint8_t(limit30(height,h-1,h+1));
-        a.power[x]=cap30(47+int(236.f*e.note+154.f*e.air+100.f*e.voice-78.f*e.low));
-        a.tintSky[x]=uint8_t(15+234*tint);
-        const int end=a.farY[x]<12?a.farY[x]:12;
-        for(int y=0;y<end;y++) if((x-a.sunX)*(x-a.sunX)+(y-a.sunY)*(y-a.sunY)>30)
-          touch30(a,x,y,214,v);
-        a.strokeX=(x+1)%30;
-      }
-    }
-    if(spark || melody) {
-      // High notes place small lights, then redraw existing ones. Old star
-      // coordinates are repainted with the local sky, never cleared globally.
-      int x=(a.offset+11*(a.starLine%30))%30;
-      a.starLine=uint16_t((a.starLine+1u)%30u);
-      int y=(v>>13)%unsigned(limit30(int(a.farY[x])-2,1,7));
-      int oldY=a.stars[x];
-      a.stars[x]=255;
-      if(oldY<18) touch30(a,x,oldY,256,v);
-      if((x-a.sunX)*(x-a.sunX)+(y-a.sunY)*(y-a.sunY)>33 && (v&3u)!=1u) {
-        a.stars[x]=uint8_t(y);
-        touch30(a,x,y,192,v);
-      }
-    }
+    if(a.flow>2.f) a.flow=2.f;
   }
   if(!a.ready) { SEGMENT.fill(BLACK); return; }
   present30(a.canvas,256);
 }
 
-// Muzyka tworzy życie. Growing stems retain a record of where melody
-// steered each new node. A mature flower can send a seed to another root.
+// New seeds read the current phrase. Mature shoots keep their old shape.
+// A daughter inherits its parent's colour, never a timer-selected species.
 struct Shoot30 {
   float growth,open,age,charge,dry;
   int8_t x[25],swivel;
-  uint8_t goal,started,tone;
+  uint8_t goal,started,tone,species;
 };
 struct Seed30 { float x,y,dx,dy; uint8_t tone; };
 struct Garden30 {
   Page30 canvas;
+  Ear30 ear;
   Shoot30 sprout[5];
   Seed30 motes[10];
-  float soil,feed,air;
+  float soil,feed,air,flight,fromX,fromY,wing,jump;
   uint32_t seed;
-  uint8_t next,child;
-  bool pending;
+  uint8_t child,target;
+  bool pending,started;
 };
 static Tint30 petal30(int tone) {
   static constexpr Tint30 petals[7]={{255,24,76},{253,76,15},{99,38,254},
                                     {8,165,251},{249,18,178},{226,134,9},{12,215,164}};
   return petals[tone%7];
-}
-static void germinate30(Garden30& a,unsigned r,const Env& s,bool child) {
-  static constexpr uint8_t where[5]={2,0,4,1,3};
-  int which=where[a.next];
-  for(int n=0;n<5;n++) {
-    const int j=where[(a.next+n)%5];
-    if(!a.sprout[j].started) { which=j; a.next=uint8_t((a.next+n+1)%5);break; }
-  }
-  auto &g=a.sprout[which];
-  if(g.started) {
-    // When the garden fills, recycle a single spent flower on a new beat.
-    int oldest=which;
-    for(int k=0;k<5;k++) if(a.sprout[k].age>a.sprout[oldest].age) oldest=k;
-    auto &old=a.sprout[oldest];
-    if(old.age>12.f && old.open>.33f && !old.dry) old.dry=.01f;
-    return;
-  }
-  g=Shoot30{};
-  g.started=1;
-  g.x[0]=int8_t(3+which*6-which/3+int((r>>3)%3u)-1);
-  g.tone=uint8_t((child?a.child+1u:(r>>11)+which*2u)%7u);
-  for(unsigned n=0;n<5;n++) {
-    bool found=false;
-    for(const auto &f:a.sprout) if(&f!=&g && f.started && f.tone==g.tone) found=true;
-    if(!found) break;
-    g.tone=(g.tone+3u)%7u;
-  }
-  g.goal=uint8_t((which==2?20:((which==0||which==4)?14:9))+(r>>6)%4u);
-  g.swivel=(r&1)?1:-1;
-  g.growth=.07f;
-  g.charge=1.6f+.85f*s.music.low;
 }
 static void scatter30(Garden30& a,int x,int y,int tone,uint32_t v) {
   for(auto &p:a.motes) if(p.dy==0.f) {
@@ -4295,6 +4447,175 @@ static void flower30(Page30& page,int x,int y,int tone,float open,float light,fl
   glow30(page,x,y,{255,194,61},bri);
   add30(page,x,y,{255,253,202},int(206.f*light));
 }
+static int base30(int k) { return 3+6*k-k/3; }
+static int room30(const Garden30& a) {
+  static constexpr uint8_t order[5]={2,0,4,1,3};
+  for(unsigned j=0;j<5;j++) {
+    int k=order[j];
+    if(!a.sprout[k].started) return k;
+  }
+  return -1;
+}
+static void sprout30(Garden30& a,int k,unsigned v,bool child) {
+  Shoot30& g=a.sprout[k];
+  g=Shoot30{};
+  g.started=1;
+  g.x[0]=int8_t(base30(k)+int((v>>3)%3u)-1);
+  g.tone=uint8_t(child?(a.child+1+(v>>7)%2u)%7u:((v>>11)+k*2u)%7u);
+  for(unsigned n=0;n<5;n++) {
+    bool found=false;
+    for(const auto &f:a.sprout) if(&f!=&g && f.started && f.tone==g.tone) found=true;
+    if(!found) break;
+    g.tone=(g.tone+3u)%7u;
+  }
+  g.goal=uint8_t((k==2?19:((k==0||k==4)?13:8))+(v>>6)%4u);
+  g.species=a.ear.scene;
+  g.swivel=(v&1u)?1:-1; g.growth=.10f; g.charge=1.6f;
+}
+static Tint30 reef30(uint8_t kind,int t) {
+  const Tint30 f=petal30(t);
+  if(kind==Port30) return blend30({255,78,32},f,139);
+  if(kind==Glass30) return blend30({128,38,255},f,165);
+  if(kind==Silk30) return blend30({18,205,224},f,155);
+  return f;
+}
+// Draw a small branch only as its parent grows past the node.
+static void limb30(Page30 &p,const Shoot30& g,int x,int y,int k,int j,int h,
+                   int strength,int lift,float wind) {
+  const int m=j+2*k, sign=((m>>1)&1)?1:-1;
+  const Tint30 tint=reef30(g.species,g.tone);
+  if(g.species==Pine30 || g.species==Port30) {
+    if(j<3 || (m%3)!=0) return;
+    const bool tree=g.species==Pine30;
+    const int side=((m/3)&1)?-1:1;
+    const Tint30 wood=tree?Tint30{61,131,75}:blend30(tint,{34,44,170},82);
+    const int spread=h-j;
+    if(spread<1) return;
+    const int length=limit30(spread,1,tree?4:3);
+    int xx=x;
+    for(int q=1;q<=length;q++) {
+      xx=x+side*(q>2?(tree?3:2):q);
+      add30(p,xx,y-q+1,wood,strength*2/3+lift);
+      if(q>1) add30(p,xx,y-q,wood,strength/2+lift);
+    }
+    const int yy=y-length;
+    if(tree) {
+      add30(p,xx-side,yy,{19,165,73},strength/2+lift);
+      add30(p,xx,yy-1,{47,207,88},strength*2/3+lift);
+      add30(p,xx+side,yy,{5,121,99},strength/2);
+      if(spread>4) glow30(p,xx,yy,tint,100+lift);
+    } else {
+      glow30(p,xx,yy,tint,strength*2/3+lift);
+      if(spread>=4) {
+        add30(p,xx+side,yy-1,{42,222,238},115+lift);
+        add30(p,xx,yy-1,tint,132);
+      }
+    }
+  } else if(g.species==Silk30) {
+    if(j<3 || (j&1) || j>=h-1) return;
+    for(int d=-1;d<=1;d+=2) {
+      add30(p,x+d,y-1,{12,121,151},strength/2+lift);
+      add30(p,x+2*d,y-2,tint,strength/2+lift);
+      if((j+2*k)%4==0) add30(p,x+3*d,y-2-int(wind*.95f),{68,195,222},strength/3+lift);
+    }
+  } else if((m%4)==2 && j<h-1) {
+    const bool fungi=g.species==Glass30;
+    const int side=(m%8==2?-1:1);
+    Tint30 c=fungi?Tint30{86,38,224}:Tint30{20,167,66};
+    add30(p,x+side,y-1,c,strength*2/3+lift);
+    add30(p,x+side,y,c,strength/3+lift);
+    add30(p,x+2*side,y-1,c,strength/2+lift);
+    add30(p,x+2*side,y-2,fungi?tint:Tint30{22,220,117},strength/2+lift);
+    if(fungi) add30(p,x+sign,y-2,tint,strength/2);
+  }
+}
+static void crown30(Page30& p,const Shoot30& g,int x,int y,float light,float wind) {
+  const float open=g.open*(.82f+.18f*light);
+  const Tint30 tint=reef30(g.species,g.tone);
+  const int q=int(225.f*open);
+  if(g.species==Lake30) { flower30(p,x,y,g.tone,open,light,wind); return; }
+  if(open<.14f) { glow30(p,x,y,tint,141+int(82*light));return; }
+  if(g.species==Glass30) {
+    // Domed caps, a luminous underside, small contrasting spots.
+    for(int u=-3;u<=3;u++) {
+      const int j=u<0?-u:u;
+      const int d=j==3?0:(j==2?1:2);
+      for(int v=0;v<=d;v++) add30(p,x+u,y-v,tint,v==0?q/2:q);
+      add30(p,x+u,y,{39,204,238},q*3/4);
+      if(j==1) add30(p,x+u,y-2,{255,174,94},q*2/3);
+    }
+    glow30(p,x,y+1,{215,152,255},int(q*(.5f+.48f*light)));
+  } else if(g.species==Pine30) {
+    for(int u=-2;u<=2;u++) {
+      const int j=u<0?-u:u;
+      add30(p,x+u,y,{6,175,88},q);
+      add30(p,x+u,y-1,{11,101,121},q);
+      if(j<2) add30(p,x+u,y-2,{78,183,76},q);
+      if(j==2) add30(p,x+u,y+1,{14,105,66},q);
+    }
+    glow30(p,x,y-1,tint,q);
+    add30(p,x-1,y,tint,q*3/4);
+    add30(p,x+1,y-2,{134,244,105},q*3/5);
+  } else if(g.species==Port30) {
+    for(int d=-1;d<=1;d+=2) {
+      add30(p,x+d,y-1,tint,q);
+      glow30(p,x+2*d,y-2,blend30(tint,{251,118,55},89),q);
+      add30(p,x+2*d,y-3,{52,217,244},q*2/3);
+    }
+    add30(p,x,y-1,tint,q);
+    glow30(p,x,y-2,{252,185,67},q);
+  } else {
+    for(int d=-1;d<=1;d+=2) {
+      add30(p,x+2*d,y,tint,q);add30(p,x+d,y,tint,q*2/3);
+      add30(p,x+d,y-d,tint,q);
+      add30(p,x,y+2*d,{69,190,228},q);
+      add30(p,x-d,y-d,tint,q);
+    }
+    glow30(p,x,y,{244,255,177},q);
+  }
+}
+// A high phrase wakes a small visitor. A bass attack makes it dart. Its
+// trajectory follows the envelopes; no path advances during a pause.
+static void guest30(Garden30& a,const Env& s,float dt,bool tick,bool beat) {
+  const auto &h=a.ear;
+  const auto &e=s.music;
+  if((tick || beat) && h.time>3.f) a.jump=1.f;
+  a.jump=track(a.jump,0.f,dt,3.f,3.f);
+  if(h.time<3.f) return;
+  const float wing=quickSine(a.wing);
+  const int x=15+int(11.25f*quickSine(a.air));
+  const int y=4+int(2.23f*quickSine(a.air*2.f)+1.2f*e.low-1.6f*a.jump);
+  auto &p=a.canvas;
+  const int q=int((93+92*e.voice+64*a.jump)*sat((h.time-3.f)*.55f));
+  if(h.scene==Port30) {
+    const int dir=quickCosine(a.air)>0?1:-1;
+    for(int k=-1;k<=1;k++) {
+      add30(p,x+k,y,{18,155,251},q);
+      add30(p,x+k,y-1,{35,92,181},q);
+    }
+    add30(p,x+dir,y,{255,241,162},q);
+    add30(p,x-2*dir,y-1,{68,211,240},q);
+    add30(p,x-2*dir,y+1,{68,211,240},q);
+    glow30(p,x,y,{105,208,198},q/2);
+  } else if(h.scene==Glass30) {
+    glow30(p,x,y,{116,235,255},q);
+    int j=quickCosine(a.air)>0?-1:1;
+    add30(p,x+j,y,{42,75,242},q*2/3);
+    add30(p,x+2*j,y+1,{133,22,242},q/2);
+    glow30(p,29-x,7-y,{249,55,167},q*2/3);
+  } else {
+    const Tint30 c=h.scene==Pine30?Tint30{255,89,29}:Tint30{249,58,197};
+    glow30(p,x,y,{255,242,104},q*2/3);
+    for(int d=-1;d<=1;d+=2) {
+      add30(p,x+d,y-1,c,q);
+      add30(p,x+d,y+1,c,q*2/3);
+      if(wing>-.07f) {
+        add30(p,x+2*d,y-1,c,q); add30(p,x+2*d,y,{18,177,242},q);
+        if(wing>.60f) add30(p,x+2*d,y-2,{252,174,90},q);
+      }
+    }
+  }
+}
 static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool sounding) {
   if(s.visible<=0.f) { SEGMENT.fill(BLACK); return; }
   const Expression &e=s.music;
@@ -4302,30 +4623,52 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
   const bool melody=sounding && s.lastChord==s.last;
   const bool twinkle=sounding && (s.lastSpark==s.last || s.lastSnap==s.last);
   const float seconds=sounding?dt:0.f;
+  const float grow=.26f+.74f*(SEGMENT.speed*(1.f/96.f))*(SEGMENT.speed*(1.f/96.f));
+  const float life=seconds*grow;
   const float surge=fmaxf(s.hit,rollPulse(s,167.f));
   const float breeze=.26f*e.low+.82f*e.note+1.15f*e.voice+.62f*e.air;
-  a.air=wrap(a.air+seconds*breeze*1.9f,tau);
+  a.air=wrap(a.air+seconds*(.18f+.36f*breeze),tau);
+  a.wing=wrap(a.wing+seconds*(3.25f+8.9f*e.air+4.4f*e.note+5.f*s.spark),tau);
   const unsigned tone=note30(b);
-  if(sounding) {
-    a.soil+=seconds*(s.energy*.56f+.63f*e.low+e.body*.26f+e.note*.70f);
-    a.feed+=seconds*(e.voice+e.air+e.low*.42f);
-    // Melody without a kick can germinate a new plant as well.
-    if(stroke || a.soil>2.65f || !a.seed || a.pending) {
+  if(sounding && dt>0.f) {
+    hear30(a.ear,s,b,dt);
+    a.soil+=life*(s.energy*.31f+.46f*e.low+e.body*.26f+e.note*.41f+.39f*e.voice+.38f*e.air);
+    a.soil+=grow*((stroke?.38f:0.f)+(melody?.06f:0.f));
+    a.feed=fminf(2.f,a.feed+seconds*(e.voice+e.air+e.low*.42f));
+    if(a.pending) {
+      // The seed actually travels to an empty root. Sound powers the trip.
+      a.flight+=seconds*(.33f+.23f*e.note+.32f*e.air+.18f*e.low)+ (stroke?.044f:0.f);
+      if(a.flight>=1.f) {
+        sprout30(a,a.target,turn30(a.seed,tone),true);
+        a.flight=0.f; a.pending=false; a.soil=0.f;
+      }
+    } else if(!a.started || a.soil>3.9f) {
       const auto v=turn30(a.seed,tone);
-      germinate30(a,v,s,a.pending);
-      a.pending=false;
+      const int slot=room30(a);
+      if(slot>=0) {
+        sprout30(a,slot,v,false); a.started=true;
+      } else {
+        int victim=-1;
+        bool busy=false;
+        for(int k=0;k<5;k++) {
+          const auto &g=a.sprout[k];
+          if(g.dry>0.f) busy=true;
+          const bool replace=g.species!=a.ear.scene && a.ear.vote>5.f;
+          if(g.open>.42f && g.age>(replace?14.f:32.f) &&
+             (victim<0 || g.age>a.sprout[victim].age)) victim=k;
+        }
+        if(!busy && victim>=0) a.sprout[victim].dry=.01f;
+      }
       a.soil=0.f;
     }
   }
   Page30& page=a.canvas;
   memset(&page,0,sizeof(Page30));
-  // A soft aquamarine bed and branching roots. Every fresh stroke sends
-  // a narrow crest through the stems. A fast pair has two crests.
+  const Tint30 bed=a.ear.scene==Port30?Tint30{16,60,196}:(a.ear.scene==Glass30?Tint30{68,37,187}:Tint30{4,111,161});
   for(int x=0;x<30;x++) {
     const float fall=waveSin(x*.12f+a.air/tau);
     const int q=int(25+20*fall+62*surge+28*e.low);
-    add30(page,x,29,{4,98,179},q);
-    add30(page,x,28,{3,124,96},q>>1);
+    add30(page,x,29,bed,q);add30(page,x,28,{3,124,96},q>>1);
   }
   float crest[2]={-10.f,-10.f};
   for(int j=0;j<2;j++) {
@@ -4336,26 +4679,38 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
     auto &g=a.sprout[k]; if(!g.started) continue;
     const unsigned v=tone^(a.seed>>3)^unsigned(19*k);
     const float wind=quickSine(a.air+float(k)*1.9f);
-    if(stroke) g.charge=fminf(2.6f,g.charge+(s.repeatHit?.72f:1.04f));
-    if(melody) g.charge=fminf(2.6f,g.charge+.33f);
-    const float push=fminf(g.charge,seconds*9.1f);
+    if(stroke) g.charge=fminf(2.6f,g.charge+grow*(s.repeatHit?.19f:.33f));
+    if(melody) g.charge=fminf(2.6f,g.charge+grow*.09f);
+    const float push=fminf(g.charge,life*3.1f);
     g.charge-=push;
-    g.age+=seconds*(.18f+.53f*e.low+.34f*e.voice+.68f*e.note+.42f*e.body);
+    g.age=fminf(300.f,g.age+life*(.38f+.47f*e.low+.24f*e.voice+.34f*e.note+.22f*e.body+.24f*e.air));
     int prior=int(g.growth);
-    const int base=3+k*6-k/3;
+    const int base=base30(k);
     if(g.dry>0.f) {
-      g.dry+=seconds*(.35f+.66f*s.energy);
-      g.open=fmaxf(0.f,g.open-seconds*2.f);
-      g.growth=fmaxf(0.f,g.growth-seconds*(4.f+13.f*s.energy));
-      if(g.growth<.01f) { g.started=0; a.child=g.tone; a.pending=true; continue; }
+      g.dry+=life;
+      g.open=fmaxf(0.f,g.open-life*.71f);
+      g.growth=fmaxf(0.f,g.growth-life*(2.5f+3.1f*s.energy));
+      if(g.growth<.01f) {
+        g.started=0; a.target=uint8_t(k); a.pending=true; a.flight=0.f;
+        int parent=-1;
+        for(int u=0;u<5;u++) if(u!=k && a.sprout[u].started &&
+            (parent<0 || a.sprout[u].open>a.sprout[parent].open)) parent=u;
+        if(parent>=0) {
+          const auto &p=a.sprout[parent];a.child=p.tone;
+          a.fromX=p.x[int(p.growth)];a.fromY=27-int(p.growth);
+        } else { a.fromX=base; a.fromY=26; a.child=g.tone; }
+        continue;
+      }
     } else {
-      g.growth=fminf(float(g.goal),g.growth+push+seconds*(.43f*e.low+1.5f*e.body+3.1f*e.note+2.55f*e.voice+.72f*s.energy));
+      g.growth=fminf(float(g.goal),g.growth+push+life*(.40f*e.low+.43f*e.body+
+                   .64f*e.note+.58f*e.voice+.48f*s.energy+.29f*e.air));
       if(g.growth>=g.goal) {
-        const float feed=.33f*e.low+.47f*e.note+e.voice*.76f+e.air*1.5f;
-        g.open=sat(g.open+feed*seconds+(twinkle?.33f:0.f)+(stroke?.12f:0.f));
+        const float feed=.21f*e.low+.20f*e.note+.35f*e.voice+.37f*e.air+.14f*s.energy;
+        g.open=sat(g.open+feed*life+grow*((twinkle?.073f:0.f)+(stroke?.037f:0.f)));
       }
     }
     const int h=int(g.growth);
+    if(g.age<2.1f) g.species=a.ear.scene;
     for(int j=prior+1;j<=h;j++) {
       const int prev=g.x[j-1];
       if(j%3==0) g.swivel=(b.bins[5]+b.bins[6]>b.bins[8]+b.bins[9]?1:-1)*(k%2?1:-1);
@@ -4374,33 +4729,37 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
     }
     glow30(page,rootX,27,{16,236,132},int(69+144*surge));
     int prev=rootX;
+    Tint30 stem=blend30({0,106,108},{36,230,106},int(35+127.f*e.note+57.f*wind));
+    if(g.species==Glass30) stem={86,68,227};
+    if(g.species==Port30) stem=blend30({10,84,187},petal30(g.tone),123);
+    if(g.species==Silk30) stem={17,131,213};
+    if(g.species==Pine30) stem={92,120,54};
     for(int j=1;j<=h;j++) {
       x=int(g.x[j])+(j>h-4 && j>5?bend:0);
       const int y=27-j;
       const float wave=fmaxf(ridge(float(j)-crest[0],3.05f),ridge(float(j)-crest[1],2.65f));
       const int boost=int(137.f*wave);
-      const Tint30 green=blend30({0,106,108},{36,230,106},int(35+127.f*e.note+57.f*wind));
-      add30(page,x,y,green,dim*3/5+boost);
+      add30(page,x,y,stem,dim*3/5+boost);
       add30(page,x,y,{123,165,34},boost);
-      if(prev!=x) add30(page,prev,y,green,dim/3);
-      if((j+2*k)%4==2 && j<h-1) {
-        const int sign=(j+2*k)%8==2?-1:1;
-        const Tint30 blade=blend30({3,150,84},{139,241,16},int(66.f+105.f*e.body));
-        add30(page,x+sign,y-1,blade,dim*2/3+boost);
-        add30(page,x+sign,y,green,dim/2);
-        add30(page,x+2*sign,y-1,blade,dim/2+boost);
-        add30(page,x+2*sign,y-2,{18,241,147},dim/4+boost);
-      }
+      if(prev!=x) add30(page,prev,y,stem,dim/3);
+      limb30(page,g,x,y,k,j,h,dim,boost,wind);
       prev=x;
     }
     const int y=27-h;
     const float flash=sat(.17f+.3f*e.voice+.51f*s.spark+.54f*s.snap+.37f*surge+.18f*e.air);
     if(g.dry>0.f) add30(page,x,y,{199,88,17},150);
-    else flower30(page,x,y,g.tone,g.open*(.74f+.26f*flash),flash,wind);
+    else crown30(page,g,x,y,flash,wind);
     if(twinkle && g.open>.38f && a.feed>.27f && ((unsigned(k)+(tone>>8))%3u!=1)) {
       scatter30(a,x,y-1,g.tone,v); a.feed=0.f;
     }
     if(stroke && g.open>.6f && g.dry>0.f) scatter30(a,x,y-1,g.tone,v);
+  }
+  if(a.pending) {
+    float q=a.flight;
+    int x=int(.5f+a.fromX+(float(base30(a.target))-a.fromX)*q);
+    int y=int(.5f+a.fromY+(27.f-a.fromY)*q-11.f*q*(1.f-q));
+    glow30(page,x,y,{255,243,162},242);
+    add30(page,x-1,y-1,petal30(a.child),107);
   }
   for(auto &p:a.motes) if(p.dy>0.f) {
     p.y-=seconds*p.dy*(.43f+1.30f*e.air+.63f*e.voice);
@@ -4409,6 +4768,7 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
     const int x=int(p.x+.5f),y=int(p.y+.5f);
     glow30(page,x,y,blend30(petal30(p.tone),{190,255,255},110),int(113+86*e.air));
   }
+  guest30(a,s,seconds,twinkle,stroke);
   present30(page,unsigned(256.f*s.visible+.5f));
 }
 
@@ -4575,8 +4935,8 @@ static const char i30_aurora_name[] PROGMEM = "C.K Zorza polarna@,Czułość sto
 
 static void mode_i30_paint() { Infinity30::render(Infinity30::modePaint); }
 static void mode_i30_life()  { Infinity30::render(Infinity30::modeLife); }
-static const char i30_paint_name[] PROGMEM = "C.K Muzyka maluje@,Czułość stopy,,,,Zatrzymaj obraz;;;2f;ix=170,o1=0,o2=0,o3=0";
-static const char i30_life_name[]  PROGMEM = "C.K Muzyka tworzy życie@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
+static const char i30_paint_name[] PROGMEM = "C.K Muzyka maluje@Tempo malowania,Czułość stopy,,,,Zatrzymaj obraz;;;2f;sx=96,ix=170,o1=0,o2=0,o3=0";
+static const char i30_life_name[]  PROGMEM = "C.K Muzyka tworzy życie@Tempo wzrostu,Czułość stopy;;;2f;sx=96,ix=170,o1=0,o2=0,o3=0";
 
 /////////////////////
 //  UserMod Class  //
