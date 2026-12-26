@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 5.3 PL. All fourteen effects share one music engine.
+// Infinity30 | 5.4 PL. All fourteen effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -1629,9 +1629,14 @@ struct Expression {
   float peak[5], low, body, note, voice, air;
   float warm, swell, drift, bloom, push, dimensional;
 };
+struct Riser {
+  uint8_t now, bed, span, base, proof, mark, high, mean;
+};
 struct Env {
   Expression music;
-  uint32_t lastAudio, last, lastHit, lastSpark, lastChord, lastSnap, kickRGB;
+  uint32_t lastAudio, last, lastHit, kickRGB;
+  uint8_t chordAge, snapAge, sparkAge, sparkColumn;
+  Riser riser;
   uint16_t intervals[6];
   float period, lowBed, confidence;
   float previous, floorLevel, valley, bass, mid, treble, presence, energy;
@@ -1639,7 +1644,8 @@ struct Env {
   float weight, lead, sheen, visible, returnGlow, voxPhase;
   // Three redundant previous readings now come directly from binHistory.
   float noise, micBed, glowLevel;
-  uint16_t fullAge, softProof;
+  uint16_t fullAge;
+  uint8_t softProof, phrase;
   float impactMean, zoomPeak, zoom, clapEdge;
   bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1, innerOpen:1;
 
@@ -1651,7 +1657,7 @@ struct Env {
   uint8_t active:4, origin:4;
   uint8_t samples:3, inputKind:2, softOpen:1;
   uint8_t binHistory[16];
-  uint8_t strobePower; // master enabled, scaled to 1..255
+  uint8_t strobePower; // non-zero only during a white riser highlight
   uint16_t strobeHold:10, tipPeak:6; // 0..520 ms, 0..63 in the attack bands
   uint16_t strokeAge:10, tipMin:6;   // 0..1000 ms, 0..63 in the same bands
   float bottom; // short trough of the lowest two FFT bands
@@ -1814,7 +1820,7 @@ static void reset(Env& s,uint8_t id,uint32_t now) {
   s.lastAudio=now-1700u; s.fullAge=1700u;
   forgetTempo(s);
   s.last=now-24u; s.lastHit=now-1800u;
-  s.lastSpark=s.lastChord=s.lastSnap=now-1100u;
+  s.sparkAge=s.chordAge=s.snapAge=255u;
   s.strokeAge=1000u;
   s.armed=true; s.active=s.origin=id; s.fade=1.f;
 }
@@ -1831,7 +1837,7 @@ static inline float colourControl(uint8_t id) {
 static void sizeAccent(Env& s,const Bands& b,uint32_t now,bool kicked,bool snapRise,
                        float rise,float punchRise,float clapRise) {
   constexpr uint32_t togetherMs=54u;
-  const bool paired=now-s.lastSnap<=togetherMs;
+  const bool paired=s.snapAge<=togetherMs;
   if(snapRise || (paired && kicked && clapRise>.10f)) {
     // Listen for a sharp mid-high edge. A cymbal on its own should only glint.
     // A clap can start quietly and grow during the next FFT frame.
@@ -1967,7 +1973,9 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
   e.low=track(e.low,q[0],dt,8.5f,3.8f);
   e.body=track(e.body,q[1],dt,6.6f,3.2f);
   e.note=track(e.note,q[2],dt,6.2f,2.7f);
-  e.voice=track(e.voice,q[3],dt,8.f,4.6f);
+  // Formants below the old 8..9 pair now also carry the phrase.
+  const float voice=fmaxf(q[3]*.83f,s.phrase*(1.f/255.f));
+  e.voice=track(e.voice,voice,dt,8.f,4.6f);
   e.air=track(e.air,q[4],dt,13.f,6.2f);
   // Bands 5..7 overlap many instruments. Track their balance, not a label.
   const float colour=(.43f*b.bins[6]+b.bins[7]+.65f*(b.bins[8]+b.bins[9]))/
@@ -2041,13 +2049,89 @@ static float hushLevel(Env& s,const Bands& b,float dt,uint32_t gap,bool stable,b
   const unsigned ms=gap<55u?gap:55u;
   // Integrate in milliseconds, including short holes between FFT updates.
   // Starting from black needs several frames. An isolated tick stays dark.
-  if(evidence) s.softProof=uint16_t(s.softProof+ms>220u?220u:s.softProof+ms);
-  else s.softProof=uint16_t(s.softProof>ms?s.softProof-ms:0u);
+  if(evidence) s.softProof=uint8_t(s.softProof+ms>220u?220u:s.softProof+ms);
+  else s.softProof=uint8_t(s.softProof>ms?s.softProof-ms:0u);
   if(s.softProof>=112u) s.softOpen=true;
   if(!s.softProof) s.softOpen=false;
   if(!evidence || !s.softOpen) return 0.f;
   const float spectral=(focussed||broad)?float(high):0.f;
   return fmaxf(spectral,volume?fminf(18.f,level*1.50f):0.f);
+}
+
+// 5.4. Use short saturated ages for the two debounce windows. No clock
+// alias at 65536 ms, and the segment stays within its old RAM allowance.
+static inline uint8_t cueAge(uint8_t age,uint32_t gap) {
+  return gap>=255u-age ? 255u : uint8_t(age+gap);
+}
+
+// Tonal mids in several adjacent bands suggest a sung phrase. A synth or
+// piano can also match. Follow the syllables and preserve the original
+// high-mid attack (lead) for fine colour changes. No trigger from volume.
+static void voiceCue(Env& s,const Bands& b,float dt,bool stable,bool full,bool soft) {
+  if(!s.awake || !stable || b.kind!=2) {s.phrase=0; return;}
+  float target=0.f;
+  if(full || soft) {
+    const float low=fmaxf(b.body,.52f*b.bodyLow);
+    const float vowel=fmaxf(b.vocal,.56f*b.bins[7]*(1.f/255.f));
+    const float formant=fmaxf(b.bins[6],b.bins[7])*(1.f/255.f);
+    const float pair=fminf(low+.32f*formant,vowel+.23f*formant);
+    const float mid=.36f*low+.42f*vowel+.62f*pair;
+    const float mask=.26f*b.sub+.14f*b.crack+.23f*b.air+.16f*b.top;
+    const float x=mid-mask;
+    target=soft ? .42f*smooth((x-.006f)*18.f) :
+                  smooth((x-.034f)*2.12f);
+  }
+  float q=track(s.phrase*(1.f/255.f),target,dt,10.2f,5.75f);
+  s.phrase=(q<.023f && target==0.f) ? 0u : uint8_t(255.f*q+.5f);
+}
+
+// A sweep must lift the FLOOR across a broad treble band. A single hat,
+// a few loud clicks, an isolated whistle or one jump to a constant hiss
+// must not arm a repeating flash. There is no periodic flash generator.
+// Compare successive ~130 ms windows. Repeated spikes with deep valleys
+// indicate fast percussion even when the treble is continually present.
+static bool risingNoise(Riser& r,const Bands& b,uint32_t gap,bool live) {
+  if(!live || b.kind!=2 || gap>100u) {r=Riser{};return false;}
+  if(!gap) return false;
+  unsigned top=0,second=0,third=0,sum=0;
+  for(unsigned n=11;n<=15;n++) {
+    const unsigned v=b.bins[n]; sum+=v;
+    if(v>top) {third=second;second=top;top=v;}
+    else if(v>second) {third=second;second=v;}
+    else if(v>third) third=v;
+  }
+  // At least three participating bands, including the high end. Quantiles
+  // discount a single prominent spectral line in the middle of the sweep.
+  const unsigned air=b.bins[13]+b.bins[14]+b.bins[15];
+  if(third<15u || air<65u || third*7u<top) {r=Riser{};return false;}
+  const unsigned breadth=(sum+5u*third+5u)/10u;
+  if(!r.span) r.bed=r.high=r.mean=uint8_t(breadth);
+  else {
+    if(breadth<r.bed) r.bed=uint8_t(breadth);
+    if(breadth>r.high) r.high=uint8_t(breadth);
+    const unsigned span=r.span+gap;
+    r.mean=uint8_t((unsigned(r.mean)*r.span+breadth*gap+span/2u)/span);
+  }
+  r.span=uint8_t(r.span+gap);
+  if(r.span<130u) return false;
+  r.span=0;
+  const uint8_t v=uint8_t((3u*r.mean+r.bed+2u)/4u), prior=r.now;
+  r.now=v;
+  if(!prior || v+10u<prior || v>prior+61u ||
+     (r.high-r.bed)>30+.21f*r.mean) {
+    r.proof=0; r.base=v; if(v>r.mark)r.mark=v;
+    return false;
+  }
+  if(v<=prior+1u) {
+    if(v+4u<prior && r.proof) --r.proof;
+    if(!r.proof) r.base=v;
+    return false;
+  }
+  if(r.proof<5u) ++r.proof;
+  // A new flash needs a further measured increase in the sustained floor.
+  if(r.proof<3u || v<53u || v<r.base+26u || v<r.mark+16u) return false;
+  r.mark=v;
+  return true;
 }
 
 static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first) {
@@ -2113,6 +2197,11 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   s.visible=s.glowLevel*ceiling;
   s.returnGlow=track(s.returnGlow,0.f,dt,4.4f,4.4f);
   const bool live=full && stable;
+  s.chordAge=cueAge(s.chordAge,gap);
+  s.sparkAge=cueAge(s.sparkAge,gap);
+  s.snapAge=cueAge(s.snapAge,gap);
+  const bool shower=risingNoise(s.riser,b,gap,live);
+  voiceCue(s,input,dt,stable,full,soft);
   const auto* oldBin=s.binHistory;
   const float priorPunch=stable ? oldBin[2]/255.f : b.punch;
   const float priorClap=stable ? (.28f*oldBin[10]+.38f*oldBin[11]+.34f*oldBin[12])/255.f : b.crack;
@@ -2331,7 +2420,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
                                     s.lowBed<.085f && b.sub<.17f));
   // All modes share one onset history, including both sides of a mix.
   // An extra stroke needs a fresh broadband attack after the low end fell.
-  // Only the regular kick detector feeds the BPM, scene and strobe paths.
+  // Only the regular kick detector feeds BPM and scene changes.
   bool newStroke=false, sameStroke=false;
   if(!stable || !s.awake || !s.seen || b.kind!=2 || !SEGMENT.intensity) {
     s.strokeAge=1000u; s.quick=s.tandem=s.warmFront=s.repeatHit=false;
@@ -2441,10 +2530,26 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
       if(clearEdge || fromQuiet) newStroke=true;
     }
   }
-  const bool kicked=live && SEGMENT.intensity && now-s.lastHit>=guard &&
+  // Harmonics from a voice can fill upper bass bins 2..4. Look for an
+  // independent lower attack when entering a phrase. Preserve close pairs,
+  // rhythmic passages and strong kicks under a voice, without delaying them.
+  const float formantNow=fmaxf(fmaxf(b.vocal,b.body),.72f*fmaxf(b.bins[6],b.bins[7])*(1.f/255.f));
+  const bool singing=s.phrase>53u || formantNow>.116f;
+  const bool upperFundamental=b.punch>.15f && u3>.59f*b.punch && u1<.84f*b.punch;
+  const bool bodyWeak=b.sub<.35f*b.punch && b.sub<.54f*u1+.015f;
+  const bool clippedVoice=b.punch>.97f && u3>.88f && b.sub<.43f &&
+                   s.phrase>94u && b.crack<.08f && edgeUp<.04f && subUp<.17f;
+  const bool rooted=(subUp>.12f && bassUp>.17f && b.sub>.25f*b.punch) ||
+                    (subUp>.075f && bassUp>.12f && b.sub>.34f*b.punch && u1>.57f*b.punch);
+  const bool unmetered=!s.seen || since>fmaxf(1100.f,2.4f*s.period);
+  const bool vocalSpill=b.kind==2 && singing && upperFundamental && unmetered &&
+      (clippedVoice || (bodyWeak && !rooted &&
+      (formantNow>.18f*b.punch || (s.phrase>53u && b.bodyLow>.62f*b.low)) &&
+      (b.bins[4]>.49f*b.bins[2] || b.sub<.245f*b.punch || subUp<.086f)));
+  const bool kicked=live && SEGMENT.intensity && !vocalSpill && now-s.lastHit>=guard &&
                     !sameStroke &&
                     (drum || subDrum || frontDrum || restart || (!rumble && !pitched && accept));
-  const bool followUp=!kicked && newStroke;
+  const bool followUp=!kicked && newStroke && !vocalSpill;
   s.peak=b.peak; s.previous=b.low;
   s.floorLevel=track(s.floorLevel,b.low,dt,2.4f,2.4f);
   s.hit=track(s.hit,0.f,dt,10.f,9.f);
@@ -2454,8 +2559,8 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   // Compare rising edges as well as running averages. A held note makes
   // a soft glow, but cannot retrigger the short accents on every frame.
   if(live && (b.body>s.mid+.069f || detail.melody>.20f) &&
-     b.body>.33f*fmaxf(b.vocal,b.bodyLow) && now-s.lastChord>=155u) {
-    s.chord=sat(fmaxf(b.body-s.mid,.35f*detail.melody)*4.5f); s.lastChord=now;
+     b.body>.33f*fmaxf(b.vocal,b.bodyLow) && s.chordAge>=155u) {
+    s.chord=sat(fmaxf(b.body-s.mid,.35f*detail.melody)*4.5f); s.chordAge=0;
     s.tint+=.35f*detail.melody*(.4f+detail.brilliance);
   }
   // Inspect concurrent rises separately from the long-running band levels.
@@ -2467,14 +2572,15 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
                   b.crack>.121f && (b.crack>.30f*b.air+.03f ||
                    (clapRise>.17f && b.crack>.18f*b.air+.014f && b.crack>.97f*b.vocal)) &&
                   (b.air<.70f || clapRise>.16f || b.crack>.77f*b.air) &&
-                  (b.crack>.83f*b.vocal || clapRise>.27f) && now-s.lastSnap>=170u;
+                  (b.crack>.83f*b.vocal || clapRise>.27f) && s.snapAge>=170u;
   if(snapRise) {
     s.snap=sat(fmaxf(b.crack-s.presence,.84f*detail.clap)*3.5f);
-    s.lastSnap=now;
+    s.snapAge=0;
   }
   if(live && (b.air>s.treble+.048f || detail.hat>.15f) && hatRise>.033f &&
-     (!snapRise || b.air>b.crack*1.28f) && now-s.lastSpark>=84u) {
-    s.spark=sat(fmaxf(b.air-s.treble,.48f*detail.hat)*4.f); s.lastSpark=now;
+     (!snapRise || b.air>b.crack*1.28f) && s.sparkAge>=84u) {
+    s.spark=sat(fmaxf(b.air-s.treble,.48f*detail.hat)*4.f); s.sparkAge=0;
+    s.sparkColumn=uint8_t(((now*2654435761u)>>17)%26u);
   }
   s.presence=track(s.presence,b.crack,dt,14.f,6.7f);
   s.bass=track(s.bass,b.sub,dt,19.f,6.f);
@@ -2483,7 +2589,8 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   s.weight=track(s.weight,b.bodyLow,dt,12.f,5.1f);
   s.lead=track(s.lead,sat(b.vocal+.35f*detail.voice),dt,15.f,6.4f);
   s.sheen=track(s.sheen,sat(b.top*(1.f+.35f*detail.hiss)),dt,8.5f,3.8f);
-  s.voxPhase=wrap(s.voxPhase+dt*(6.7f*s.lead+1.15f*s.energy),tau);
+  const float voxSpeed=2.46f*s.lead+3.16f*s.phrase*(1.f/255.f);
+  s.voxPhase=wrap(s.voxPhase+dt*voxSpeed,tau);
   const float feel=soft ? .020f+.061f*focus : smooth((levelNow-.028f)*4.7f);
   s.energy=track(s.energy,feel,dt,soft?4.f:14.f,2.6f);
   s.fade=sat(s.fade+dt*4.85f);
@@ -2523,28 +2630,20 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
     s.pulse[0]=Wave{4.23f,velocity,waveGain};
   }
   musicalMotion(s,b,detail,id,dt,kicked,snapRise,returning);
-  // c3 is a 5-bit slider. Preserve the regular envelope at the old defaults
-  // (8 or 16). The Błysk checkbox is the master. Never read a hidden c3,
-  // nor send a strobe into a gentle scene during a mixed transition.
+  // Regular coloured kicks and optional white highlights are independent.
+  // c3 is a 5-bit control. The upper range is opt-in. A gentle scene in
+  // either half of a mix vetoes the sharp accent. One shared holdoff.
   const uint8_t power=accent && hasStrobe(id) && hasStrobe(s.active) &&
                       (s.fade>=1.f || hasStrobe(s.origin)) && SEGMENT.custom3>=19 ?
                       uint8_t(63+16*(SEGMENT.custom3-19)) : 0;
   s.strobeHold=(gap>=s.strobeHold) ? 0u : uint16_t(s.strobeHold-gap);
-  if(bool(power)!=bool(s.strobePower)) s.flash=0.f;
-  s.strobePower=power;
-  if(power) {
-    // One sharp accent per real low-end attack, no free-running oscillator.
-    // The delay only vetoes events, it never schedules a replacement.
-    if(kicked) {
-      const bool strong=s.zoomPeak>.39f || (b.low>.29f && fmaxf(rise,punchRise)>.125f)
-                         || (b.low>.17f && rise>.18f);
-      s.flash=0.f;
-      if(!s.strobeHold && strong) {
-        s.flash=power*(1.f/255.f);
-        s.strobeHold=520;
-      }
-    } else if(!live || !s.seen || now-s.lastHit>=58u) s.flash=0.f;
-  } else if(kicked) s.flash=accent ? 1.f : 0.f;
+  if(!power || !live || !s.riser.now || s.strobeHold<=462u || kicked || followUp)
+    s.strobePower=0;
+  if(power && shower && !s.strobeHold && !kicked && !followUp) {
+    s.strobePower=power;
+    s.strobeHold=520; // 58 ms highlight, at least 520 ms between starts
+  }
+  if(kicked) s.flash=accent ? 1.f : 0.f;
   else if(!accent || !s.seen || !b.kind) s.flash=0.f;
   else if(s.flash>0.f) {
     const float age=sat(float(now-s.lastHit)/flashMs(s));
@@ -2774,6 +2873,11 @@ static Frame makeFrame(uint8_t fx,const Env& s,float colorValue,float zoom) {
   }
   if(fx==4) {
     // All parts share a single centre and a Euclidean distance in LED units.
+    const float vowel=s.phrase*(1.f/255.f);
+    p.pupil=7.85f+.98f*e.voice;
+    p.wind=smooth((vowel-.055f)*1.46f)*(1.f-.8f*s.hit)*(1.f-.59f*roll);
+    p.beamX=1.f/(2.88f+3.02f*vowel);
+    p.beamY=1.14f+2.86f*vowel;
     p.spin=sat(.71f*e.low+.52f*s.bass);
     p.bend=.96f+.06f*e.voice+.04f*e.air;
     if(s.tandem) {
@@ -3004,6 +3108,22 @@ static Ink speaker(float x,float y,float radius,const Frame &p) {
     c=c+Ink{1.f,.35f,.04f}*(.51f*p.snap*screw*sweep);
     // Keep a dark channel between the bezel and the new lip on the first frame.
     c=c*(1.f-.98f*p.hit*smooth((radius-4.90f)*1.21f));
+  }
+  // Two opposed arcs trace a syllable inside a bounded annulus. Their
+  // length and colour follow the formants. They never travel outwards.
+  // x,y already include the housing scale. Radius is still in panel LEDs.
+  if(p.wind>.01f && radius>6.05f && radius<11.85f) {
+    const float u=.84f*(x*p.lx+y*p.ly);
+    const float v=.84f*(y*p.lx-x*p.ly)*(u<0.f?-1.f:1.f);
+    const float d=radius-p.pupil;
+    const float band=ridge(d,1.08f);
+    const float arc=ridge(v*p.beamX,1.f);
+    const float tip=ridge(v-p.beamY,1.76f);
+    const float haze=ridge(d,2.25f);
+    const Ink flame=mixInk({1.f,.06f,.38f},{.16f,.66f,1.f},sat(.5f+.072f*v));
+    c=c+(flame*((1.17f*band+.23f*haze)*arc)
+         +white*(.97f*tip*band)
+         +violet*(.61f*ridge(d-1.82f,.91f)*ridge(v+1.6f,3.8f)))*p.wind;
   }
   if(radius>6.15f && (p.wake[0].gain>0.f || p.wake[1].gain>0.f))
     return speakerWater(radius,p,c);
@@ -3485,7 +3605,7 @@ struct KickColour {
     sharp=s.strobePower!=0;
     if(sharp) {
       // Only illuminate existing contours. Leave the dark gaps untouched.
-      gain=s.flash;
+      gain=s.strobePower*(1.f/255.f);
       mix=red=green=blue=0.f;
       return;
     }
@@ -3518,7 +3638,7 @@ struct KickColour {
   }
 };
 static void kickLight(Env& s) {
-  if(s.flash<=0.f) return;
+  if(s.flash<=0.f && !s.strobePower) return;
   const int w=SEG_W,h=SEG_H;
   KickColour kick;
   kick.prepare(s,w,h,nullptr,1);
@@ -3532,7 +3652,7 @@ static void kickLight(Env& s) {
 // write to WLED. No repeated XY lookups or readback during the kick.
 static void finishGrid(Env& s,uint32_t* pixels,unsigned copies) {
   const int w=copies==4 ? 15 : 30,h=copies==1?30:15;
-  if(s.flash>0.f) {
+  if(s.flash>0.f || s.strobePower) {
     KickColour kick;
     kick.prepare(s,w,h,pixels,copies);
     for(int k=0;k<w*h;k++) pixels[k]=kick.apply(pixels[k]);
@@ -3649,7 +3769,7 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
   const float flash=s.flash;
   const float roll=rollPulse(s,147.f);
   const float cut=sat(.49f*s.hit+.39f*flash+.43f*s.zoom+.60f*roll);
-  const float bolt=s.quick ? 0.f : s.strobePower ? 1.8f*flash :
+  const float bolt=s.strobePower ? 1.8f*s.strobePower*(1.f/255.f) : s.quick ? 0.f :
                    (SEGMENT.check3 ? flash*(.87f+.29f*s.zoom)+.17f*s.hit : 0.f);
   const float gain=255.f*opacity*s.visible*(.51f+.38f*e.swell+.09f*s.mid);
   const Ink night={.001f,.002f,.017f};
@@ -3675,7 +3795,7 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
   const float inverse=.5f/(1.f+fabsf(radius));
   // A second, finer arc trails exceptional hits. Its delay scales with tempo.
   const float echo=smooth((s.pulse[0].level-.82f)*7.5f)*smooth((radius-4.1f)*.31f);
-  const float sparkX=2.5f+float(((s.lastSpark*2654435761u)>>17)%26u);
+  const float sparkX=2.5f+float(s.sparkColumn);
   const float sparkLight=s.spark+.44f*s.snap;
   const float invLip=1.f/(1.11f+.27f*s.bass+.17f*s.chord);
   // Backtracking short segments make a continuous, sharply bent stroke
@@ -3902,8 +4022,8 @@ static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
   const float high=sat(.43f*e.air+.83f*s.spark+.44f*s.snap);
   const float body=sat(.62f*e.low+.38f*s.bass);
   const float roll=rollPulse(s,146.f);
-  const float kick=s.flash, sharp=s.strobePower ? kick : 0.f;
-  const float soft=s.strobePower ? 0.f : kick;
+  const float kick=s.flash, sharp=s.strobePower*(1.f/255.f);
+  const float soft=kick;
   const float gain=255.f*s.visible*opacity*(.55f+.27f*s.energy+.17f*e.swell);
   const Ink frost={.82f,.965f,1.f}, ink={.008f,.010f,.053f};
   const Ink blue=mixInk({.045f,.32f,1.f},{.01f,.98f,.90f},.47f+.44f*drift);
@@ -4420,7 +4540,7 @@ static void paint30(Landscape30& a,const Env& s,const Bands& b,float dt,bool sou
       a.kind=Lake30;
     }
     const Expression &e=s.music;
-    const bool beat=mark30(s),mid=s.lastChord==s.last,high=s.lastSpark==s.last || s.lastSnap==s.last;
+    const bool beat=mark30(s),mid=s.chordAge==0,high=s.sparkAge==0 || s.snapAge==0;
     hear30(a.ear,s,b,dt);
     const unsigned note=note30(b);
     const unsigned v=turn30(a.seed,note);
@@ -4726,8 +4846,8 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
   if(s.visible<=0.f) { SEGMENT.fill(BLACK); return; }
   const Expression &e=s.music;
   const bool stroke=sounding && mark30(s);
-  const bool melody=sounding && s.lastChord==s.last;
-  const bool twinkle=sounding && (s.lastSpark==s.last || s.lastSnap==s.last);
+  const bool melody=sounding && s.chordAge==0;
+  const bool twinkle=sounding && (s.sparkAge==0 || s.snapAge==0);
   const float seconds=sounding?dt:0.f;
   const float grow=.26f+.74f*(SEGMENT.speed*(1.f/96.f))*(SEGMENT.speed*(1.f/96.f));
   const float life=seconds*grow;
@@ -4960,7 +5080,7 @@ static void eclipseUpdate(EclipseState& a,const Bands& b,float dt,bool fresh) {
   a.tilt=track(a.tilt,sat(.73f*e.voice+.42f*e.note+.19f*s.chord),dt,3.8f,2.1f);
   a.inclination=track(a.inclination,sat(.77f*e.body+.24f*e.voice+.31f*s.snap),dt,3.6f,2.5f);
   a.roll=wrap(a.roll+dt*(s.speed*.81f+(s.backwards?-1.f:1.f)*(.21f*e.note+.56f*e.voice+.38f*high)),tau);
-  if(s.lastSpark==s.last || s.lastSnap==s.last) {
+  if(s.sparkAge==0 || s.snapAge==0) {
     int peak=10;
     for(int k=11;k<=15;k++) if(b.bins[k]>b.bins[peak]) peak=k;
     a.flare=wrap(a.roll/tau+.128f*(peak-10)+.06f,1.f);
@@ -5172,7 +5292,7 @@ static void render(uint8_t startMode) {
   const Colour light=lighting(s,colorValue);
   // Ordinary frames can go straight to WLED. Only wireframes and
   // flashes benefit from composing in scratch. A mixed sky is added last.
-  const bool needsCanvas=(s.flash>0.f || opacity>0.f) && sky==0.f;
+  const bool needsCanvas=(s.flash>0.f || s.strobePower || opacity>0.f) && sky==0.f;
   uint32_t* pixels=grid && s.hasCanvas && needsCanvas ?
       reinterpret_cast<uint32_t*>(storage+sizeof(Env)) : nullptr;
   Surface surface{pixels};
