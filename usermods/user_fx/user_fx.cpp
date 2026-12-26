@@ -1615,18 +1615,31 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 5.4 PL. All fourteen effects share one music engine.
+// Infinity30 | 5.5 PL. All fifteen effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
 constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeDisco=10;
-constexpr uint8_t modePaint=11, modeLife=12, modeEclipse=13, modeCount=14, mixCount=11;
+constexpr uint8_t modePaint=11, modeLife=12, modeEclipse=13, modeStage=14, modeCount=15, mixCount=11;
 constexpr float tau = 6.28318530718f;
 struct Wave {
   float radius, velocity, level;
 };
+// Live direction, 10 bytes per playing segment. No event queue or timecode.
+enum Look30 : uint8_t { Hush30, Solo30, Pulse30, Drive30, Build30, Open30 };
+struct Direction30 {
+  uint16_t spaceMs;
+  uint16_t risingMs:10, sceneLock:6;
+  uint16_t openMs:10, focus:6;
+  uint8_t drums, edges, movement;
+  bool rhythm:1, hard:1, singing:1, used:1, softScene:1, pending:1, rested:1, fullFan:1;
+};
+static_assert(sizeof(Direction30)==10,"C.K lighting budget");
 struct Expression {
-  float peak[5], low, body, note, voice, air;
+  // Five peak references in Q2.14. Even the quiet input boost is <= 2.45.
+  uint16_t peak[5];
+  Direction30 stage;
+  float low, body, note, voice, air;
   float warm, swell, drift, bloom, push, dimensional;
 };
 struct Riser {
@@ -1652,8 +1665,8 @@ struct Env {
   uint8_t innerLight, strokePeak, strokeFloor;
   Wave pulse[2];
   float support, depth, emphasis, foundation;
-  bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1, repeatHit:1;
-  // 14 effects, 6 intervals and 3 input types. Keep the 320-byte budget.
+  bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1, repeatHit:1, cutReady:1;
+  // 15 effects, 6 intervals and 3 input types. Keep the 320-byte budget.
   uint8_t active:4, origin:4;
   uint8_t samples:3, inputKind:2, softOpen:1;
   uint8_t binHistory[16];
@@ -1825,7 +1838,7 @@ static void reset(Env& s,uint8_t id,uint32_t now) {
   s.armed=true; s.active=s.origin=id; s.fade=1.f;
 }
 // Fixed values reproduce the original 30 x 30 defaults even when an old
-// preset supplies hidden slider values. Only four modes read c3.
+// preset supplies hidden slider values. Only the five strobe-capable modes read c3.
 static inline float motionScale(uint8_t id) { return id==mode4D ? 87.f : 98.f; }
 static inline float colourControl(uint8_t id) {
   return id==mode4D ? 24.f*(255.f/31.f) : 200.f;
@@ -1876,12 +1889,111 @@ static void sizeAccent(Env& s,const Bands& b,uint32_t now,bool kicked,bool snapR
   s.zoom=(kicked || s.seen) ? s.zoomPeak*(1.f-smooth(float(age)/length)) : 0.f;
   if(float(age)>=length) s.zoomPeak=0.f;
 }
-// Choose the best matching *other* scene at a musical entrance. No playlist,
+// Observe the contrast *between* strokes. A light cue cannot feed the
+// detector, advance its clock or fire a white pulse. Durations only qualify
+// an observed change or release an existing cue.
+static inline Look30 look30(const Direction30& a) {
+  if(a.openMs) return Open30;
+  if(a.risingMs) return Build30;
+  if(a.hard) return Drive30;
+  if(a.rhythm) return Pulse30;
+  return a.singing ? Solo30 : Hush30;
+}
+static inline float opening30(const Direction30& a) {
+  return smooth(a.openMs*(1.f/570.f));
+}
+static inline float pace30(const Direction30& a) {
+  return a.movement*(1.f/255.f);
+}
+static inline float climb30(const Env& s) {
+  const Direction30& a=s.music.stage;
+  if(!a.risingMs) return 0.f;
+  return smooth(a.risingMs*(1.f/600.f))*(.36f+.64f*smooth((s.riser.now-48.f)*.0063f));
+}
+static void direct30(Env& s,const Bands& b,float dt,unsigned elapsed,bool stable,
+                     bool sounding,bool kicked,bool extra,bool snare,bool shower,bool fromCut,
+                     float lowRise,float tipRise) {
+  Direction30& a=s.music.stage;
+  if(!stable || !s.awake || b.kind!=2) { a=Direction30{}; return; }
+  if(!elapsed) return;
+  const bool hat=s.sparkAge==0 && s.spark>.20f;
+  const bool stroke=kicked || extra;
+  const bool hadRhythm=a.rhythm, hadDrive=a.hard;
+  const unsigned wait=a.spaceMs;
+  a.openMs=elapsed>=a.openMs?0:uint16_t(a.openMs-elapsed);
+  a.risingMs=elapsed>=a.risingMs?0:uint16_t(a.risingMs-elapsed);
+  if(!s.riser.now) a.used=false;
+  // Only consecutive measured rises refresh the build. A constant hiss or
+  // a held cymbal loses its influence, including while the level stays high.
+  if(shower && !a.used) a.risingMs=820;
+  if(!s.riser.now && a.risingMs>570) a.risingMs=570;
+  const float scale=fminf(1.40f,fmaxf(.66f,475.f/s.period));
+  const float beat=a.drums*(1.f-.71f*dt*scale)+(kicked?84.f:extra?17.f:0.f);
+  const float upper=a.edges*(1.f-.72f*dt)+(snare?21.f:hat?16.f:0.f);
+  a.drums=uint8_t(fminf(255.f,beat+.37f));
+  // Do not let a quantised high-end envelope hang on at high frame rates.
+  const unsigned edgeCount=unsigned(fminf(255.f,upper+.32f));
+  a.edges=uint8_t(!snare && !hat && a.edges && edgeCount==a.edges ? a.edges-1u : edgeCount);
+  if(stroke) a.spaceMs=0;
+  else a.spaceMs=uint16_t(wait+elapsed>8000u?8000u:wait+elapsed);
+  // One skipped beat should not turn a groove into a new breakdown.
+  const unsigned pause=unsigned(fmaxf(1180.f,fminf(2300.f,2.52f*s.period)));
+  if(a.spaceMs>=pause) {
+    a.rhythm=false; a.drums=0;
+    if(sounding && a.spaceMs>=pause+440u) a.rested=true;
+  } else if(kicked && a.drums>=121u) a.rhythm=true;
+  const float voice=track(a.focus*(1.f/63.f),s.phrase*(1.f/255.f),dt,5.1f,2.4f);
+  a.focus=uint16_t(63.f*voice+.5f);
+  if(a.focus>=32) a.singing=true;
+  if(a.focus<=17) a.singing=false;
+  if(kicked && a.sceneLock) --a.sceneLock;
+  // Require density *and* distinct high percussion. Tempo by itself does
+  // not decide the look. A vocal foreground biases towards softer light.
+  const int push=int(a.edges)+(s.period<486.f && s.confidence>.56f?21:0)
+                 -(a.singing?23:0);
+  a.hard=a.rhythm && a.drums>=(hadDrive?63u:150u) && push>=(hadDrive?45:97);
+  if(!a.rhythm) a.pending=false;
+  if((a.hard && !hadDrive) || (a.rhythm && !hadRhythm)) a.pending=true;
+  // A true low-end entrance is needed to open the rig. The first pair
+  // after boot and a lone high transient cannot arm it on their own.
+  if(kicked) {
+    const bool slam=b.low>.155f && (fmaxf(lowRise,tipRise)>.11f || s.zoomPeak>.55f);
+    const bool tail=a.risingMs && !shower && (!s.riser.now || a.risingMs<355u);
+    const bool entrance=fromCut || (a.rested && !a.risingMs);
+    if(!a.openMs && slam && (entrance || (tail && !a.used))) {
+      a.openMs=680; a.fullFan=b.sub+.43f*b.low>b.crack+.58f*b.air;
+      a.risingMs=0; a.used=true;
+    }
+    a.rested=false;
+    a.softScene=false;
+  }
+  if(sounding) s.cutReady=a.rhythm || a.risingMs || (a.rested && s.music.swell>.15f);
+  // Slew the physical movement independently of instantaneous brightness.
+  // Leave faint music visible even if a singer pauses between syllables.
+  static constexpr float speedByLook[]={.16f,.32f,.61f,.93f,.65f,.70f};
+  const float target=speedByLook[look30(a)];
+  a.movement=uint8_t(255.f*track(pace30(a),target,dt,4.2f,2.7f)+.5f);
+}
+static inline bool cueNow30(const Env& s) {
+  return s.music.stage.openMs==680 && s.lastHit==s.last;
+}
+// Reserve some intensity for the entrance. The quiet path is unchanged,
+// so a very low vocal or a fade into silence never has a second noise gate.
+static inline float house30(const Env& s) {
+  const Direction30& a=s.music.stage;
+  if(s.inputKind!=2) return 1.f;
+  const float up=opening30(a), energy=smooth((s.energy-.12f)*2.1f);
+  const float pulse=fmaxf(s.hit,s.repeatHit ? 1.f-smooth(s.strokeAge*(1.f/150.f)) : 0.f);
+  const float level=.68f+.17f*pace30(a)+.11f*s.music.voice+.18f*pulse+
+                    .36f*up-.27f*climb30(s);
+  return 1.f-energy*(1.f-sat(level));
+}
+// Choose the best matching scene at a musical entrance. No playlist,
 // counter or random choice. Keep the current scene until real contrast returns.
 static uint8_t selectScene(const Env& s,const Bands& b,const Details& rise) {
   // A wash sustained during the preceding passage should not overpower
   // a new entrance. Weight both level and the positive spectral changes.
-  const float score[mixCount]={
+  float score[mixCount]={
     .51f*b.top+.14f*b.air+.20f*s.sheen+.18f*rise.hiss,
     .48f*b.air+.17f*s.spark+.12f*s.treble+.25f*rise.hat,
     .64f*b.body+.29f*s.chord+.40f*rise.melody,
@@ -1898,16 +2010,36 @@ static uint8_t selectScene(const Env& s,const Bands& b,const Details& rise) {
     // A bright melody over high percussion picks the mirror ball.
     1.33f*fminf(b.vocal,b.air)*(1.f-.8f*b.body)+.32f*fminf(rise.voice,rise.hat)
   };
+  // Entry decisions use accumulated rhythm and articulation too. Preserve
+  // a scene which already matches, instead of rotating to the runner-up.
+  const Direction30& a=s.music.stage;
+  if(a.openMs || a.rhythm) {
+    if(a.openMs) {
+      score[4]+=.38f+.23f*b.sub; score[modeStorm]+=.23f+.29f*b.crack;
+      score[modeHypno]+=.21f*b.air;
+    } else if(a.hard) {
+      score[modeDisco]+=.31f*b.vocal; score[modeStorm]+=.31f*b.crack;
+      score[modeHypno]+=.22f+.21f*b.air; score[mode4D]+=.28f*rise.clap;
+    } else {
+      score[4]+=.19f*b.sub; score[1]+=.14f*b.air;
+      score[modeWeave]+=.30f*s.music.voice; score[2]+=.28f*s.music.note;
+    }
+  }
   uint8_t best=s.active;
-  float high=.10f;
+  float high=fmaxf(.10f,score[best]+.076f);
   for(uint8_t i=0;i<mixCount;++i) {
-    if(i!=s.active && score[i]>high) { high=score[i]; best=i; }
+    if(score[i]>high) { high=score[i]; best=i; }
   }
   return best;
 }
+static void blendInto30(Env& s,uint8_t next) {
+  if(s.active==next || next>=mixCount) return;
+  s.origin=s.active; s.active=next; s.fade=0.f;
+  s.music.stage.sceneLock=7;
+}
 // Sound-driven attack, sustain and release for all fourteen modes. A steady bass
-// bed can hold a shape open but cannot start one. Only the leading edge of
-// an accented kick (including a slightly late clap) may change a scene.
+// bed can hold a shape open. A confirmed quiet section can now dissolve
+// to one soft scene. An entrance on a kick can switch back to a hard one.
 static void musicalMotion(Env& s,const Bands& b,const Details& rise,uint8_t id,float dt,
                           bool kicked,bool snapRise,bool returning) {
   const bool onset=kicked || (snapRise && s.seen && s.last-s.lastHit<=54u);
@@ -1932,15 +2064,30 @@ static void musicalMotion(Env& s,const Bands& b,const Details& rise,uint8_t id,f
   const float mixGate=id==mode4D ? .68f : .56f+.38f*(8.f/31.f);
   if(onset && s.hasMusic) {
     if((s.turnReady || returning) && strength>=.64f) {
-      if((id<mixCount || id==modeEclipse) && SEGMENT.check2) s.backwards=!s.backwards;
+      if((id<mixCount || id==modeEclipse || id==modeStage) && SEGMENT.check2) s.backwards=!s.backwards;
       s.turnReady=false;
     }
-    if((s.mixReady || returning) && strength>=mixGate) {
-      if(id<mixCount && SEGMENT.check1 && s.fade>=1.f) {
-        const uint8_t next=selectScene(s,b,rise);
-        if(next!=s.active) { s.origin=s.active; s.active=next; s.fade=0.f; }
-      }
-      s.mixReady=false;
+  }
+  Direction30& a=s.music.stage;
+  if(id<mixCount && SEGMENT.check1 && s.awake && s.inputKind==2 && (s.fade>=1.f || cueNow30(s))) {
+    // A long breakdown is a positive musical cue even without a kick.
+    // Hold one soft scene until percussion returns. No switching in silence.
+    if(a.rested && !a.softScene && !a.risingMs && !a.openMs && !onset &&
+       s.lastAudio==s.last && s.energy>.18f && s.music.swell>.15f) {
+      if(a.singing && s.music.voice>.30f) blendInto30(s,modeAurora);
+      else if(s.music.note>.35f) blendInto30(s,2);
+      else if(s.music.body>.30f) blendInto30(s,3);
+      else blendInto30(s,modeWeave);
+      a.softScene=true;
+    }
+    // A drop can interrupt the tail of a soft scene. Sparser grooves
+    // have to establish themselves first. Double kicks never switch looks.
+    const bool established=a.pending && a.rhythm && a.drums>=137 && !s.repeatHit;
+    const bool change=(s.mixReady || returning) && strength>=mixGate && !a.risingMs;
+    if(onset && (cueNow30(s) ||
+         (!a.sceneLock && !a.risingMs && !a.openMs && (established || (s.hasMusic && change))))) {
+      blendInto30(s,selectScene(s,b,rise));
+      a.pending=false; s.mixReady=false;
     }
   }
   if(kicked) s.hasMusic=true;
@@ -1966,8 +2113,9 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
     const float noise=.017f+.4f*s.noise;
     const float x=fmaxf(0.f,input[n]*quietGain-noise);
     // Four-second peak memory with a floor. A hiss cannot normalise to white.
-    e.peak[n]=fmaxf(x,e.peak[n]*(1.f-.24f*dt));
-    const float norm=x/fmaxf(n>=3?.22f:.265f,e.peak[n]);
+    const float ref=fmaxf(x,e.peak[n]*(1.f/16384.f)*(1.f-.24f*dt));
+    e.peak[n]=uint16_t(ref*16384.f+.5f);
+    const float norm=x/fmaxf(n>=3?.22f:.265f,ref);
     q[n]=sat(.74f*norm+.45f*x);
   }
   e.low=track(e.low,q[0],dt,8.5f,3.8f);
@@ -1988,7 +2136,7 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
   const float edge=fmaxf(rise.melody,.75f*fmaxf(rise.voice,rise.lowNote));
   const float movement=sat(.58f*e.swell+.21f*e.voice+.28f*s.chord+.24f*e.air+1.4f*edge);
   const float sign=s.backwards ? -1.f : 1.f;
-  e.drift=wrap(e.drift+dt*movement*.74f*sign,tau);
+  e.drift=wrap(e.drift+dt*movement*.74f*sign*(b.kind==2 ? .55f+.76f*pace30(e.stage) : 1.f),tau);
   // Blur attacks only for the sky. A regular beat leaves no sharp flash.
   e.bloom=track(e.bloom,s.flash,dt,4.0f,2.7f);
   // Drive the extruded shape from real attacks. Retain the 3D silhouette
@@ -2017,7 +2165,7 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
 // The gap after the last sound is long enough to finish the travelling rings.
 static constexpr uint32_t holdMs=440u, fadeMs=710u;
 static inline bool hasStrobe(uint8_t fx) {
-  return fx==4 || fx==modeHypno || fx==modeStorm || fx==modeDisco;
+  return fx==4 || fx==modeHypno || fx==modeStorm || fx==modeDisco || fx==modeStage;
 }
 // 5.3. A separate path for the light from soft passages. A focused
 // spectral peak can survive even if the group average disappears. A
@@ -2140,8 +2288,8 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   float dt=fminf(.10f,float(gap)*.001f);
   s.last=now;
   const bool autoMix=id<mixCount && SEGMENT.check1;
-  const bool autoReverse=(id<mixCount || id==modeEclipse) && SEGMENT.check2;
-  const bool accent=(id<mixCount || id==modeEclipse) && SEGMENT.check3;
+  const bool autoReverse=(id<mixCount || id==modeEclipse || id==modeStage) && SEGMENT.check2;
+  const bool accent=(id<mixCount || id==modeEclipse || id==modeStage) && SEGMENT.check3;
   const float colourGain=colourControl(id)/185.f;
   const float sens=SEGMENT.intensity/255.f;
   const float gate=.122f-.100f*sens;
@@ -2159,6 +2307,11 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   const float faint=hushLevel(s,b,dt,gap,stable,full);
   const bool soft=!full && faint>0.f;
   const float focus=sat((faint-3.f)*(1.f/24.f));
+  // Capture the real gap before lastAudio is refreshed. Preserve one
+  // eligibility bit across a short blackout, never the light itself.
+  const unsigned gapInMusic=now-s.lastAudio;
+  if(!stable || b.kind!=2 || gapInMusic>3500u) s.cutReady=false;
+  const bool fromCut=s.cutReady && gapInMusic>=1080u && full;
   if(full || soft) {
     // Smooth only the low end of the range. Let strong attacks through
     // immediately and release into a quiet verse over several frames.
@@ -2593,7 +2746,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   s.voxPhase=wrap(s.voxPhase+dt*voxSpeed,tau);
   const float feel=soft ? .020f+.061f*focus : smooth((levelNow-.028f)*4.7f);
   s.energy=track(s.energy,feel,dt,soft?4.f:14.f,2.6f);
-  s.fade=sat(s.fade+dt*4.85f);
+  s.fade=sat(s.fade+dt*(s.music.stage.softScene ? 1.9f : 4.85f));
   if(!autoMix) { s.active=s.origin=id; s.fade=1.f; }
   if(!autoReverse) s.backwards=false;
   for(Wave& w:s.pulse) {
@@ -2629,6 +2782,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
     }
     s.pulse[0]=Wave{4.23f,velocity,waveGain};
   }
+  direct30(s,b,dt,gap,stable,full||soft,kicked,followUp,snapRise,shower,fromCut,rise,punchRise);
   musicalMotion(s,b,detail,id,dt,kicked,snapRise,returning);
   // Regular coloured kicks and optional white highlights are independent.
   // c3 is a 5-bit control. The upper range is opt-in. A gentle scene in
@@ -2657,9 +2811,15 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   tempo=tempo*(.38f+.62f*tempo);
   float drive=(.17f+motionScale(id)*.0091f)*tempo*(.28f*s.energy+
               recent*(.90f*s.energy+.49f*s.hit));
+  const Direction30& rig=s.music.stage;
+  const bool directed=b.kind==2 && stable;
+  const float pace=directed ? pace30(rig) : .6f;
+  const float topLight=opening30(rig);
+  const float motion=directed ? .48f+.82f*pace+.35f*topLight : 1.f;
+  drive*=motion;
   s.speed=track(s.speed,s.backwards?-drive:drive,dt,6.1f,6.1f);
   s.phase=wrap(s.phase+dt*s.speed,tau*100.f);
-  s.travel=wrap(s.travel+dt*(s.mid*3.1f+s.chord*2.7f)*colourGain,tau);
+  s.travel=wrap(s.travel+dt*(s.mid*3.1f+s.chord*2.7f)*colourGain*motion,tau);
   float hueStep=s.tint*sat(dt*4.5f);
   s.tint-=hueStep;
   float colorRate=.31f*s.bass+.91f*s.mid+.90f*s.chord+.47f*s.spark;
@@ -2671,7 +2831,11 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
     hueStep*=s.active==2 ? .27f : .40f;
     colorRate=.37f*s.mid+.44f*s.lead+.19f*s.weight+.11f*s.spark;
   }
-  s.hue=wrap(s.hue+hueStep+dt*colorRate,tau);
+  // A phrase holds its colour. A real bass return changes the palette
+  // once and then settles, without a rainbow clock.
+  const float palette=directed ? (.16f+.64f*pace+.48f*topLight)*(1.f-.67f*climb30(s)) : 1.f;
+  if(cueNow30(s)) s.hue=wrap(s.hue+(rig.fullFan?1.52f:-1.21f),tau);
+  s.hue=wrap(s.hue+(hueStep+dt*colorRate)*palette,tau);
   // Use only measured spectral colours here. Volume alone can give a
   // dim silhouette but conveys no pitch, beat or instrument information.
   expression(s,soft && input.kind==2 ? input : b,detail,dt,stable,kicked,soft?2.45f:1.f);
@@ -2709,7 +2873,7 @@ static inline float sceneBlend(const Env& s) {
 }
 // Blend the two response profiles along with the actual scene transition.
 static inline float accentAmount(const Env& s) {
-  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f};
+  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f};
   const float before=weight[s.origin];
   return before+(weight[s.active]-before)*sceneBlend(s);
 }
@@ -2733,7 +2897,7 @@ static Colour lighting(const Env& s,float colorValue) {
     classic*=SEGMENT.check3 ? .72f : (.88f+.22f*s.hit);
     glow=speakerPart>=1.f ? classic : glow+(classic-glow)*speakerPart;
   }
-  return {1.f-2.f*x,x-y,x+y,glow};
+  return {1.f-2.f*x,x-y,x+y,glow*house30(s)};
 }
 // Exact grid radii, angles in turns (Q16) and an interpolated sine.
 // All three tables are read-only and shared between segments.
@@ -3614,7 +3778,8 @@ struct KickColour {
     red=((s.kickRGB>>16)&255u)*(mix/255.f);
     green=((s.kickRGB>>8)&255u)*(mix/255.f);
     blue=(s.kickRGB&255u)*(mix/255.f);
-    gain=accentAmount(s)*s.flash*(.78f+.16f*s.zoomPeak);
+    const float lift=opening30(s.music.stage);
+    gain=accentAmount(s)*s.flash*(.68f+.16f*s.zoomPeak+.16f*lift);
   }
   inline uint32_t apply(uint32_t rgb) const {
     if(!rgb) return 0;
@@ -3683,7 +3848,7 @@ static void drawAurora(const Env& s,float opacity) {
   const float centre=13.0f+5.25f*sinf(t)+3.6f*warm;
   const float lift=1.94f*e.swell+1.24f*warm;
   const float glow=SEGMENT.check3 ? e.bloom : 0.f;
-  const float gain=opacity*s.visible*(.28f+.40f*e.swell+.075f*warm+.095f*glow);
+  const float gain=opacity*s.visible*(.57f+.43f*house30(s))*(.28f+.40f*e.swell+.075f*warm+.095f*glow);
   const Ink back=mixInk({.22f,.033f,.91f},{.99f,.056f,.55f},warm);
   const Ink front=mixInk({.015f,.37f,1.f},{.015f,1.f,.47f},smooth((warm-.05f)*1.80f));
   const Ink amber=mixInk({.075f,1.f,.81f},{1.f,.38f,.085f},smooth((warm-.205f)*1.95f));
@@ -3771,7 +3936,7 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
   const float cut=sat(.49f*s.hit+.39f*flash+.43f*s.zoom+.60f*roll);
   const float bolt=s.strobePower ? 1.8f*s.strobePower*(1.f/255.f) : s.quick ? 0.f :
                    (SEGMENT.check3 ? flash*(.87f+.29f*s.zoom)+.17f*s.hit : 0.f);
-  const float gain=255.f*opacity*s.visible*(.51f+.38f*e.swell+.09f*s.mid);
+  const float gain=255.f*opacity*s.visible*house30(s)*(.51f+.38f*e.swell+.09f*s.mid);
   const Ink night={.001f,.002f,.017f};
   const Ink ice={.69f,.95f,1.f}, deep={.055f,.16f,1.f};
   const Ink neon=mixInk({.045f,.51f,1.f},{.01f,1.f,.56f},warmth);
@@ -4024,7 +4189,7 @@ static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
   const float roll=rollPulse(s,146.f);
   const float kick=s.flash, sharp=s.strobePower*(1.f/255.f);
   const float soft=kick;
-  const float gain=255.f*s.visible*opacity*(.55f+.27f*s.energy+.17f*e.swell);
+  const float gain=255.f*s.visible*opacity*house30(s)*(.55f+.27f*s.energy+.17f*e.swell);
   const Ink frost={.82f,.965f,1.f}, ink={.008f,.010f,.053f};
   const Ink blue=mixInk({.045f,.32f,1.f},{.01f,.98f,.90f},.47f+.44f*drift);
   const Ink rose=mixInk({.54f,.018f,1.f},{1.f,.035f,.43f},.58f+.40f*pan);
@@ -4573,7 +4738,9 @@ static void paint30(Landscape30& a,const Env& s,const Bands& b,float dt,bool sou
     const float flow=.41f*s.energy+.49f*e.swell+.30f*e.note+.19f*e.voice+.12f*e.air;
     const float events=(beat?.12f:0.f)+(mid?.038f:0.f)+(high?.031f:0.f);
     const bool firstLight=!a.pos && !a.layer;
-    a.flow+=tempo30()*(dt*flow+events)*((a.pos<32u && !a.layer)?1.8f:1.f);
+    // Only affect the rate of *new* marks. Old colour never dims.
+    const float touch=.91f+.15f*pace30(e.stage)+.28f*opening30(e.stage);
+    a.flow+=tempo30()*(dt*flow+events)*touch*((a.pos<32u && !a.layer)?1.8f:1.f);
     if(firstLight || a.sketch==30) {
       for(unsigned j=0;j<4 && a.flow>=1.f;j++) {
         a.flow-=1.f;
@@ -4852,7 +5019,8 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
   const float grow=.26f+.74f*(SEGMENT.speed*(1.f/96.f))*(SEGMENT.speed*(1.f/96.f));
   const float life=seconds*grow;
   const float surge=fmaxf(s.hit,rollPulse(s,167.f));
-  const float breeze=.26f*e.low+.82f*e.note+1.15f*e.voice+.62f*e.air;
+  const float breeze=(.26f*e.low+.82f*e.note+1.15f*e.voice+.62f*e.air)*
+                     (.80f+.34f*pace30(e.stage)+.45f*opening30(e.stage));
   a.air=wrap(a.air+seconds*(.18f+.36f*breeze),tau);
   a.wing=wrap(a.wing+seconds*(3.25f+8.9f*e.air+4.4f*e.note+5.f*s.spark),tau);
   const unsigned tone=note30(b);
@@ -5116,7 +5284,7 @@ static void eclipsePrepare(EclipseField& f,const EclipseState& a) {
     f.burst=highOf(f.burst,v.level*(1.f-smooth(age*(1.f/144.f))));
   }
   f.rim=6.30f+1.24f*f.bass+.97f*f.burst+.28f*s.zoom;
-  f.glow=s.visible*(.34f+.40f*s.energy+.21f*m.swell+.18f*f.burst);
+  f.glow=s.visible*house30(s)*(.34f+.40f*s.energy+.21f*m.swell+.18f*f.burst);
   const float spin=-.58f+.40f*quickSine(a.roll)+.55f*(a.tilt-.45f);
   f.ca=quickCosine(spin); f.sa=quickSine(spin);
   f.axis=12.74f+.59f*f.bass+.58f*f.burst;
@@ -5263,9 +5431,207 @@ static void eclipse30() {
   }
 }
 
+// C.K Realizator. A mirrored truss, moving pairs of beams, a suspended
+// ring and a floor in perspective. Evaluate each light axis once per row.
+// The two wave fronts below are the same ones used by the speaker.
+static inline float beam30(float x,float axis,float inv) {
+  const float d=(x-axis)*inv;
+  const float v=sat(1.f-d*d);
+  const float q=sat(1.f-.12f*d*d);
+  return v*v+.094f*q*q;
+}
+static void __attribute__((noinline)) lightRig30(const Env& s) {
+  const Expression& e=s.music;
+  const Direction30& a=e.stage;
+  const int w=SEG_W,h=SEG_H;
+  if(w<1 || h<1) return;
+  const float dx=30.f/w, dy=30.f/h;
+  const float u=opening30(a), build=climb30(s);
+  const float run=pace30(a), detail=smooth((run-.55f)*2.87f);
+  const float groove=smooth((run-.29f)*2.63f);
+  const float singer=sat(.66f*e.voice+.42f*(a.focus*(1.f/63.f)));
+  const float solo=singer*(1.f-.66f*groove);
+  const float drum=fmaxf(rollPulse(s,173.f),s.hit);
+  const float impact=sat(.75f*drum+.39f*s.zoom);
+  const float edge=sat(.77f*s.spark+.37f*e.air);
+  const float cross=sat(.13f+.55f*groove+.45f*s.snap+.37f*e.body);
+  const float reach=sat(.07f+.57f*groove+.12f*singer+.30f*impact+.65f*u);
+  const float pan=quickSine(s.phase*.62f+e.drift+.42f*quickSine(s.travel));
+  const float tilt=quickSine(s.phase*.37f-.62f*quickSine(s.travel)+.6f);
+  const float sing=quickCosine(s.voxPhase+.52f*quickSine(e.drift));
+  const float aim=.55f+.40f*pan;
+  // The lights gather above the rear of the floor on a measured rise.
+  // The first strong return opens a low fan or a crossed roof.
+  const float fan=reach*(1.f-.97f*build);
+  const float rests=(1.f-groove)*(1.f-build)*(1.f-u);
+  const float focus=rests*singer;
+  const float scissor=detail*(1.f-.86f*u)*(1.f-build);
+  const float rhythm=groove*(1.f-detail)*(1.f-u)*(1.f-build);
+  const float wash=sat(1.f-1.10f*rests-.62f*build);
+  const float beamOpen=sat(s.zoom+.71f*impact+.43f*s.snap);
+  const float moveA=(.09f+.89f*aim+.41f*s.snap)*rhythm;
+  const float moveB=(.50f+.48f*tilt)*rhythm;
+  const float outer=(10.2f+1.6f*build+moveA*10.6f-rhythm*8.6f+scissor*(11.2f+5.7f*pan)+u*8.4f+1.1f*tilt)*(1.f/19.f);
+  const float inner=(6.1f+.89f*sing+rhythm*(2.f-12.7f*aim)+scissor*(9.f-6.f*tilt)+u*5.7f)*(1.f/18.f);
+  const float back=(.09f+.06f*solo+.08f*aim+.16f*fan+.35f*u+.19f*impact)*(1.f-.95f*build);
+  const float high=(.26f+.34f*fan+.12f*tilt+.52f*u+.41f*beamOpen)*(1.f-.92f*build);
+  const float tip=(.045f+.062f*fan+.089f*aim+.06f*solo+.24f*u)*(1.f-.89f*build);
+  const float note=quickSine(s.hue+.45f*e.note);
+  const float amber=sat(.32f-.31f*note+.26f*focus-.12f*e.air-.19f*scissor);
+  const float colour=sat(.31f+.46f*quickCosine(.72f+s.hue)+.15f*e.body+.21f*detail);
+  const Ink violet={.36f,.023f,1.f}, cyan={.018f,.89f,1.f};
+  const Ink rose={1.f,.018f,.29f},gold={1.f,.37f,.026f};
+  const Ink beam=mixInk(mixInk(mixInk(violet,cyan,colour),gold,amber*amber),
+                          {.035f,1.f,.23f},.76f*scissor);
+  const Ink hot=mixInk(mixInk(rose,gold,.15f+.62f*e.note+.15f*focus),cyan,build);
+  const Ink ice=mixInk(beam,{.72f,.98f,1.f},.64f);
+  const Ink laser=mixInk(hot,beam,sat(.21f+.71f*groove-.30f*s.snap+.46f*build));
+  const Ink accent=mixInk(beam,hot,.88f-.49f*u);
+  const float radius=2.56f+1.96f*focus+.48f*e.low+.75f*impact+1.74f*u-1.17f*build;
+  const float diameterInv=.5f/radius;
+  const float masking=sat(1.f-.81f*scissor-.77f*u-.4f*build);
+  const float arcWidth=.45f+.33f*solo;
+  const float ringGain=(.23f+.77f*solo+.17f*e.note+.24f*impact)*masking;
+  const float a0=quickCosine(s.voxPhase+.31f*s.phase), a1=quickSine(s.voxPhase+.31f*s.phase);
+  const float roofLight=.054f+.55f*groove+.45f*s.snap+.31f*edge+(a.fullFan?.12f:.52f)*u;
+  const float stripe=.048f+.77f*impact+.33f*s.snap+.23f*build;
+  const float level=s.visible*(.50f+.28f*e.swell+.14f*s.energy+(SEGMENT.check3?.29f:.095f)*u+
+                     .08f*detail+.14f*s.flash);
+  const Colour out={1.f,0.f,0.f,level};
+  KickColour strobe{};
+  strobe.sharp=s.strobePower>0;
+  strobe.gain=s.strobePower*(1.f/255.f);
+  float wave[2]={},power[2]={};
+  for(unsigned k=0;k<2;k++) {
+    const Wave& v=s.pulse[k];
+    if(v.level<=0.f) continue;
+    const float d=fmaxf(0.f,v.radius-4.23f);
+    wave[k]=1.05f+.93f*d;
+    power[k]=v.level*(1.f-smooth((d-9.f)*.113f))*(k && !s.tandem?.38f:1.f);
+  }
+  for(int j=0;j<h;++j) {
+    const float y=(j+.5f)*dy;
+    const bool floor=y>=22.f;
+    const float z=y-22.f;
+    const float height=22.f-y;
+    const float lampA=11.9f-outer*(y-2.45f)+2.f*beamOpen*rhythm;
+    const float lampB=7.1f-inner*(y-3.45f)-1.61f*beamOpen*rhythm;
+    const float headA=roofLight*(.77f+.41f*cross)*(.12f+.88f*wash)*smooth((y-1.44f)*.92f);
+    const float headB=(.07f+.47f*groove+.39f*edge+.51f*u)*(.29f+.71f*wash)*smooth((y-2.45f)*.92f);
+    const float spread=1.f/(.82f+.012f*y);
+    const float fade=sat(.46f+.54f*(1.f-y*(1.f/25.f)));
+    const float volume=(.33f+.67f*smooth(y*.068f))*(1.f-.46f*build);
+    const float fanA=volume*(.053f+.18f*e.note+.53f*impact+.67f*u+.18f*groove)*(.24f+.76f*wash);
+    const float fanB=volume*(.026f+.67f*scissor+.56f*s.snap+.78f*u+.32f*impact);
+    const float fanC=volume*(.14f+.27f*groove+.20f*edge+.49f*build+.68f*u);
+    const float rayA=1.36f+back*height;
+    const float rayB=1.36f+high*height;
+    const float rayC=.54f+tip*height;
+    const float delta=y-11.45f;
+    const float diagonal=.51f*y-.54f+pan*1.1f;
+    const float spot=rests*(.16f+.45f*singer+.25f*e.note)*smooth((y-1.55f)*1.13f);
+    const float poolWidth=1.f/(.98f+.16f*y+.14f*sing);
+    const float roof=2.3f+.042f*y*sing;
+    const float fanD=1.8f+(1.71f+.43f*tilt)*height;
+    const float backlight=(a.fullFan?1.18f:.66f)*u+.42f*beamOpen*rhythm;
+    const float highGain=(a.fullFan?.53f:.97f)*u+.37f*scissor;
+    const float lineY=10.f+6.6f*tilt+3.1f*pan;
+    const float sweep=.51f*scissor*ridge(y-lineY,1.27f);
+    const float border=11.8f-1.5f*moveB+1.69f*beamOpen;
+    const float bulb=ridge(quickSine(1.0472f*y),.52f);
+    const float rim=1.f-smooth((fabsf(delta)-4.5f)*.31f);
+    const float trail=1.f+.9f*z;
+    const float ripple=quickSine(s.travel+y*2.35f);
+    const float pool=1.f-smooth(z*.12f);
+    const float haze=floor ? 0.f : (.025f+.07f*e.swell+.062f*build)*ridge(y-18.f,10.f);
+    const float curtain=.036f*solo+.26f*build;
+    const float floorWave=.19f+.17f*s.hit+.42f*s.flash+.24f*u;
+    const float flare=sat(.15f+.55f*s.flash+.22f*edge+.31f*u);
+    for(int i=0;i<=(w-1)/2;++i) {
+      const float x=15.f-(i+.5f)*dx;
+      Ink c{};
+      if(!floor) {
+        const float ax=beam30(x,fabsf(lampA),spread);
+        const float bx=beam30(x,fabsf(lampB),spread);
+        const float glow=beam30(x,rayA,.98f);
+        const float line=beam30(x,rayB,1.08f);
+        const float core=beam30(x,rayC,1.08f);
+        const float shaft=beam30(x,.34f,.74f)*curtain;
+        c=beam*(fade*headA*ax+line*fanB+haze)+hot*(fade*headB*bx+shaft);
+        c=c+laser*(fanA*glow+fanC*core+backlight*beam30(x,fanD,.86f));
+        c=c+beam*(sweep+highGain*beam30(x,diagonal,1.05f));
+        if(spot>.005f) {
+          const float cone=beam30(x,roof,poolWidth);
+          c=c+beam*(spot*cone*.38f)+hot*(spot*cone*.23f);
+        }
+        // Separate the side trusses from the downstage fan. Hats hit the
+        // small bulbs, the snare catches both wings as a single gesture.
+        if(x>6.f) {
+          const float side=beam30(x,border,.94f);
+          c=c+laser*(side*groove*(.055f+.55f*bulb*(.26f+edge)+.24f*s.snap));
+        }
+        if(y<5.f) {
+          const float aLamp=ridge(x-11.9f,1.51f)*ridge(y-2.54f,1.37f);
+          const float bLamp=ridge(x-7.1f,1.48f)*ridge(y-3.50f,1.19f);
+          const float cLamp=ridge(x-2.36f,1.41f)*ridge(y-2.51f,1.22f);
+          c=c+ice*((.08f+roofLight+.35f*s.spark)*aLamp+(.21f+edge+.62f*u+.37f*focus)*cLamp);
+          c=c+hot*((.22f+.19f*solo+.5f*s.snap+.43f*u)*bLamp);
+        }
+        // The iris masks the haze behind it. Formants pull two highlights
+        // around the rim. Percussion never becomes a second vocal sweep.
+        if(rim>0.f && x<8.f) {
+          const float rr=x*x+delta*delta;
+          const float d=(rr-radius*radius)*diameterInv;
+          const float dot=x*a0+delta*a1;
+          const float lip=ridge(d,1.17f);
+          const float arc=ridge(dot*arcWidth,1.f);
+          const float disc=smooth((d+.74f)*.73f);
+          c=c*(1.f-.95f*masking*(1.f-disc));
+          c=c+accent*((lip*ringGain+.18f*masking*ridge(d,2.72f))*rim);
+          c=c+ice*((.31f+.85f*solo+.47f*drum)*lip*arc+
+                   .22f*e.note*ridge(d-1.86f,1.f)*ridge(dot-2.f,1.f))*masking;
+          c=c+beam*(ridge(rr,3.8f)*(.12f+.38f*build+.34f*drum+.13f*singer));
+          c=c+laser*(.62f*focus*ridge(d-2.24f,.89f)*ridge(dot,2.36f));
+        }
+        if(y>18.f) {
+          c=c+hot*(stripe*ridge(y-21.42f,1.04f)*(.27f+.7f*ridge(x-8.3f,4.6f)));
+          c=c+ice*(flare*ridge(y-20.95f,1.80f)*ridge(x-1.27f,1.48f));
+        }
+      } else {
+        const float reflection=beam30(x,1.61f+.86f*trail+.63f*ripple,.57f)
+                              +.53f*beam30(x,.35f*trail-.34f*ripple,.71f);
+        const float tile=beam30(x,6.17f+.85f*trail,.92f);
+        c=laser*(pool*(.046f+reflection*(.16f+.15f*ripple+.38f*impact)));
+        c=c+beam*(pool*(tile*.32f+.14f*detail)*(.8f+.38f*ripple));
+        const float front=z*1.86f+.034f*x*x;
+        for(unsigned k=0;k<2;k++) if(power[k]>0.f) {
+          const float d=front-wave[k];
+          c=c+(k==0?hot:beam)*(power[k]*(.94f*ridge(d,1.83f)+.21f*ridge(d,4.f)));
+          c=c+ice*(power[k]*floorWave*ridge(d+.15f,1.33f));
+        }
+      }
+      uint32_t rgb=out.pixel(c);
+      if(strobe.sharp) rgb=strobe.apply(rgb);
+      SEGMENT.setPixelColorXY(i,j,rgb);
+      if(i!=w-1-i) SEGMENT.setPixelColorXY(w-1-i,j,rgb);
+    }
+  }
+}
+static void stage30() {
+  if(!SEGENV.allocateData(sizeof(Env)) || !SEGENV.data) FX_FALLBACK_STATIC;
+  Env& s=*reinterpret_cast<Env*>(SEGENV.data);
+  const bool first=SEGENV.call==0;
+  const uint32_t now=strip.now;
+  if(first) reset(s,modeStage,now);
+  advance(s,listen(),modeStage,now,first);
+  if(s.visible<=0.f) {SEGMENT.fill(BLACK); return;}
+  lightRig30(s);
+}
+
 static void render(uint8_t startMode) {
   if(!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
   const int w=SEG_W,h=SEG_H;
+  if(startMode==modeStage) { stage30(); return; }
   if(startMode==modeEclipse) { eclipse30(); return; }
   if(startMode>=modePaint) { studioRender(startMode); return; }
   const bool first=SEGENV.call==0, grid=w==30 && h==30;
@@ -5406,6 +5772,9 @@ static const char i30_life_name[]  PROGMEM = "C.K Muzyka tworzy życie@Tempo wzr
 static void mode_i30_eclipse() { Infinity30::render(Infinity30::modeEclipse); }
 static const char i30_eclipse_name[] PROGMEM = "C.K Zaćmienie@,Czułość stopy,,,,Orbita,Zmiana kierunku,Błysk;;;2f;ix=170,o1=1,o2=1,o3=1";
 
+static void mode_i30_stage() { Infinity30::render(Infinity30::modeStage); }
+static const char i30_stage_name[] PROGMEM = "C.K Realizator@,Czułość stopy,,,Strobo od 60%,,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1";
+
 /////////////////////
 //  UserMod Class  //
 /////////////////////
@@ -5443,6 +5812,7 @@ class UserFxUsermod : public Usermod {
     strip.addEffect(255, &mode_i30_paint, i30_paint_name);
     strip.addEffect(255, &mode_i30_life, i30_life_name);
     strip.addEffect(255, &mode_i30_eclipse, i30_eclipse_name);
+    strip.addEffect(255, &mode_i30_stage, i30_stage_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
