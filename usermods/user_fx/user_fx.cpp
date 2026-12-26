@@ -1615,12 +1615,13 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 5.5 PL. All fifteen effects share one music engine.
+// Infinity30 | 5.7 PL. All seventeen effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
 constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeDisco=10;
-constexpr uint8_t modePaint=11, modeLife=12, modeEclipse=13, modeStage=14, modeCount=15, mixCount=11;
+constexpr uint8_t modePaint=11, modeLife=12, modeEclipse=13, modeStage=14;
+constexpr uint8_t modeAtoms=15, modeSand=16, modeCount=17, mixCount=11;
 constexpr float tau = 6.28318530718f;
 struct Wave {
   float radius, velocity, level;
@@ -1629,7 +1630,7 @@ struct Wave {
 enum Look30 : uint8_t { Hush30, Solo30, Pulse30, Drive30, Build30, Open30 };
 struct Direction30 {
   uint16_t spaceMs;
-  uint16_t risingMs:10, sceneLock:6;
+  uint16_t risingMs:10, sceneLock:3, leftWing:1, ember:1, latched:1;
   uint16_t openMs:10, focus:6;
   uint8_t drums, edges, movement;
   bool rhythm:1, hard:1, singing:1, used:1, softScene:1, pending:1, rested:1, fullFan:1;
@@ -1647,7 +1648,10 @@ struct Riser {
 };
 struct Env {
   Expression music;
-  uint32_t lastAudio, last, lastHit, kickRGB;
+  uint32_t lastAudio, last, lastHit;
+  // Realizator renders its own accents and cannot join the automatic mix.
+  // Reserve its four colour-cache bytes for the continuous light balance.
+  union { uint32_t kickRGB; float rigMix; };
   uint8_t chordAge, snapAge, sparkAge, sparkColumn;
   Riser riser;
   uint16_t intervals[6];
@@ -1666,9 +1670,9 @@ struct Env {
   Wave pulse[2];
   float support, depth, emphasis, foundation;
   bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1, repeatHit:1, cutReady:1;
-  // 15 effects, 6 intervals and 3 input types. Keep the 320-byte budget.
-  uint8_t active:4, origin:4;
-  uint8_t samples:3, inputKind:2, softOpen:1;
+  // Keep the 320-byte budget. Five bits are needed for effect 16.
+  uint8_t active:5, samples:3;
+  uint8_t origin:5, inputKind:2, softOpen:1;
   uint8_t binHistory[16];
   uint8_t strobePower; // non-zero only during a white riser highlight
   uint16_t strobeHold:10, tipPeak:6; // 0..520 ms, 0..63 in the attack bands
@@ -1836,6 +1840,8 @@ static void reset(Env& s,uint8_t id,uint32_t now) {
   s.sparkAge=s.chordAge=s.snapAge=255u;
   s.strokeAge=1000u;
   s.armed=true; s.active=s.origin=id; s.fade=1.f;
+  if(id==modeStage) s.rigMix=0.f;
+  else s.kickRGB=0u;
 }
 // Fixed values reproduce the original 30 x 30 defaults even when an old
 // preset supplies hidden slider values. Only the five strobe-capable modes read c3.
@@ -1987,6 +1993,41 @@ static inline float house30(const Env& s) {
   const float level=.68f+.17f*pace30(a)+.11f*s.music.voice+.18f*pulse+
                     .36f*up-.27f*climb30(s);
   return 1.f-energy*(1.f-sat(level));
+}
+// Long notes fill the arch. Accumulated percussion opens the laser banks.
+// No genre lookup or sequencer. An audible entrance has its own fast path,
+// independent of the slower crossfade between instruments.
+static void steerRig30(Env& s,float dt,bool directed,bool kicked,bool snare,bool extra) {
+  Direction30& a=s.music.stage;
+  if(!directed || !s.awake) {
+    s.rigMix=0.f; a.leftWing=0; a.ember=0; a.latched=0; return;
+  }
+  if(dt<=0.f) return;
+  const Expression& e=s.music;
+  const float attack=smooth((float(a.edges)-25.f)*.0176f);
+  const float pulse=smooth((float(a.drums)-76.f)*.0071f);
+  const float voice=.50f*e.voice+.50f*(a.focus*(1.f/63.f));
+  const float held=smooth((voice+.24f*e.note-.34f)*1.36f);
+  // A repeated kick can support either look. A hi-hat on its own cannot
+  // open the banks. Nor can a lone snare steal the stage during a rise.
+  float aim=a.rhythm ? sat(.09f+.82f*attack+.22f*s.confidence+.14f*pulse
+                           -.70f*held-.105f*e.note) : 0.f;
+  if(a.hard) aim=fmaxf(aim,.965f);
+  if(a.risingMs || a.openMs) aim=s.rigMix;
+  s.rigMix=track(s.rigMix,aim,dt,a.hard?2.86f:1.55f,a.rhythm?1.13f:3.60f);
+  // Hold a single colour through the passage. The low end relative to
+  // the top, at the entry, selects a hot bank or a cool green one.
+  if(s.rigMix<.14f && !a.risingMs) a.latched=0;
+  if(!a.latched && (a.hard || (kicked && s.rigMix>.12f) || s.rigMix>=.155f) &&
+      !a.risingMs && !a.openMs) {
+    a.ember=e.low>.32f+.87f*e.air+.18f*e.voice;
+    a.latched=1;
+  }
+  if(snare && !kicked && !extra && !a.risingMs && !a.openMs && a.rhythm)
+    a.leftWing=!a.leftWing;
+}
+static inline float bank30(const Env& s) {
+  return smooth((s.rigMix-.155f)*1.44f);
 }
 // Choose the best matching scene at a musical entrance. No playlist,
 // counter or random choice. Keep the current scene until real contrast returns.
@@ -2839,6 +2880,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   // Use only measured spectral colours here. Volume alone can give a
   // dim silhouette but conveys no pitch, beat or instrument information.
   expression(s,soft && input.kind==2 ? input : b,detail,dt,stable,kicked,soft?2.45f:1.f);
+  if(id==modeStage) steerRig30(s,dt,directed,kicked,snapRise,followUp);
 }
 // Single-shot motion envelope. The timestamp is reset only by the two
 // audio onset paths above. This never schedules a second event by itself.
@@ -2873,7 +2915,7 @@ static inline float sceneBlend(const Env& s) {
 }
 // Blend the two response profiles along with the actual scene transition.
 static inline float accentAmount(const Env& s) {
-  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f};
+  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f,0.f,0.f};
   const float before=weight[s.origin];
   return before+(weight[s.active]-before)*sceneBlend(s);
 }
@@ -5431,10 +5473,10 @@ static void eclipse30() {
   }
 }
 
-// C.K Realizator. A mirrored truss, moving pairs of beams, a suspended
-// ring and a floor in perspective. Evaluate each light axis once per row.
-// The two wave fronts below are the same ones used by the speaker.
-static inline float beam30(float x,float axis,float inv) {
+// C.K Realizator 5.6. A suspended light above an arched stage, three
+// diffraction fans in black air, and two independent waves on the floor.
+// Geometry is evaluated once per row. Only the moving lights need handedness.
+static inline __attribute__((always_inline)) float beam30(float x,float axis,float inv) {
   const float d=(x-axis)*inv;
   const float v=sat(1.f-d*d);
   const float q=sat(1.f-.12f*d*d);
@@ -5446,61 +5488,54 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
   const int w=SEG_W,h=SEG_H;
   if(w<1 || h<1) return;
   const float dx=30.f/w, dy=30.f/h;
-  const float u=opening30(a), build=climb30(s);
-  const float run=pace30(a), detail=smooth((run-.55f)*2.87f);
-  const float groove=smooth((run-.29f)*2.63f);
-  const float singer=sat(.66f*e.voice+.42f*(a.focus*(1.f/63.f)));
-  const float solo=singer*(1.f-.66f*groove);
-  const float drum=fmaxf(rollPulse(s,173.f),s.hit);
-  const float impact=sat(.75f*drum+.39f*s.zoom);
-  const float edge=sat(.77f*s.spark+.37f*e.air);
-  const float cross=sat(.13f+.55f*groove+.45f*s.snap+.37f*e.body);
-  const float reach=sat(.07f+.57f*groove+.12f*singer+.30f*impact+.65f*u);
-  const float pan=quickSine(s.phase*.62f+e.drift+.42f*quickSine(s.travel));
-  const float tilt=quickSine(s.phase*.37f-.62f*quickSine(s.travel)+.6f);
-  const float sing=quickCosine(s.voxPhase+.52f*quickSine(e.drift));
-  const float aim=.55f+.40f*pan;
-  // The lights gather above the rear of the floor on a measured rise.
-  // The first strong return opens a low fan or a crossed roof.
-  const float fan=reach*(1.f-.97f*build);
-  const float rests=(1.f-groove)*(1.f-build)*(1.f-u);
-  const float focus=rests*singer;
-  const float scissor=detail*(1.f-.86f*u)*(1.f-build);
-  const float rhythm=groove*(1.f-detail)*(1.f-u)*(1.f-build);
-  const float wash=sat(1.f-1.10f*rests-.62f*build);
-  const float beamOpen=sat(s.zoom+.71f*impact+.43f*s.snap);
-  const float moveA=(.09f+.89f*aim+.41f*s.snap)*rhythm;
-  const float moveB=(.50f+.48f*tilt)*rhythm;
-  const float outer=(10.2f+1.6f*build+moveA*10.6f-rhythm*8.6f+scissor*(11.2f+5.7f*pan)+u*8.4f+1.1f*tilt)*(1.f/19.f);
-  const float inner=(6.1f+.89f*sing+rhythm*(2.f-12.7f*aim)+scissor*(9.f-6.f*tilt)+u*5.7f)*(1.f/18.f);
-  const float back=(.09f+.06f*solo+.08f*aim+.16f*fan+.35f*u+.19f*impact)*(1.f-.95f*build);
-  const float high=(.26f+.34f*fan+.12f*tilt+.52f*u+.41f*beamOpen)*(1.f-.92f*build);
-  const float tip=(.045f+.062f*fan+.089f*aim+.06f*solo+.24f*u)*(1.f-.89f*build);
-  const float note=quickSine(s.hue+.45f*e.note);
-  const float amber=sat(.32f-.31f*note+.26f*focus-.12f*e.air-.19f*scissor);
-  const float colour=sat(.31f+.46f*quickCosine(.72f+s.hue)+.15f*e.body+.21f*detail);
-  const Ink violet={.36f,.023f,1.f}, cyan={.018f,.89f,1.f};
-  const Ink rose={1.f,.018f,.29f},gold={1.f,.37f,.026f};
-  const Ink beam=mixInk(mixInk(mixInk(violet,cyan,colour),gold,amber*amber),
-                          {.035f,1.f,.23f},.76f*scissor);
-  const Ink hot=mixInk(mixInk(rose,gold,.15f+.62f*e.note+.15f*focus),cyan,build);
-  const Ink ice=mixInk(beam,{.72f,.98f,1.f},.64f);
-  const Ink laser=mixInk(hot,beam,sat(.21f+.71f*groove-.30f*s.snap+.46f*build));
-  const Ink accent=mixInk(beam,hot,.88f-.49f*u);
-  const float radius=2.56f+1.96f*focus+.48f*e.low+.75f*impact+1.74f*u-1.17f*build;
-  const float diameterInv=.5f/radius;
-  const float masking=sat(1.f-.81f*scissor-.77f*u-.4f*build);
-  const float arcWidth=.45f+.33f*solo;
-  const float ringGain=(.23f+.77f*solo+.17f*e.note+.24f*impact)*masking;
-  const float a0=quickCosine(s.voxPhase+.31f*s.phase), a1=quickSine(s.voxPhase+.31f*s.phase);
-  const float roofLight=.054f+.55f*groove+.45f*s.snap+.31f*edge+(a.fullFan?.12f:.52f)*u;
-  const float stripe=.048f+.77f*impact+.33f*s.snap+.23f*build;
-  const float level=s.visible*(.50f+.28f*e.swell+.14f*s.energy+(SEGMENT.check3?.29f:.095f)*u+
-                     .08f*detail+.14f*s.flash);
-  const Colour out={1.f,0.f,0.f,level};
+  const float open=opening30(a), rise=a.openMs?0.f:climb30(s);
+  const float bank=bank30(s), run=pace30(a);
+  const float strong=smooth((run-.30f)*1.80f);
+  const float vocal=sat(.64f*e.voice+.42f*(a.focus*(1.f/63.f)));
+  const float second=rollPulse(s,173.f);
+  const float drum=fmaxf(second,s.hit);
+  const float punch=sat(.76f*drum+.31f*s.zoom);
+  const float hat=sat(.81f*s.spark+.28f*e.air);
+  const float clap=s.snap;
+  const float side=a.leftWing?-1.f:1.f;
+  const float sweep=quickSine(s.phase*.62f+e.drift+.44f*quickSine(s.travel));
+  const float tilt=quickSine(s.phase*.47f-.60f*quickSine(s.travel)+.7f);
+  const float drift=quickCosine(e.drift+.41f*quickSine(s.travel));
+  const float balance=.50f+.49f*quickSine(e.drift+.83f);
+  const float settle=(1.f-open)*(1.f-rise);
+  const float soft=(1.f-bank)*settle;
+  const float cut=bank*settle;
+  // Reserve the darkest space for a sustained phrase without a kick.
+  // Removing the outside arch lets the singer carry the composition.
+  const float solo=vocal*smooth((float(a.spaceMs)-730.f)*.00072f);
+  const float roofLight=soft*(1.f-.86f*solo);
+  const float blue=sat(.66f*balance+.33f*e.warm);
+  const Ink indigo={.16f,.037f,1.f},sea={.006f,.77f,1.f},pink={1.f,.055f,.32f};
+  const Ink gold={1.f,.46f,.051f}, mint={.033f,1.f,.28f}, ember={1.f,.045f,.009f};
+  const Ink arch=mixInk(indigo,sea,blue);
+  const Ink dusk=mixInk({.51f,.024f,1.f},indigo,balance);
+  const Ink sun=mixInk(pink,gold,sat(.13f+.50f*e.warm+.29f*e.note));
+  const Ink laser=a.ember?ember:mint;
+  const Ink tip=a.ember?Ink{1.f,.45f,.063f}:Ink{.53f,1.f,.095f};
+  const Ink fan=a.fullFan?Ink{1.f,.24f,.024f}:Ink{.004f,.71f,1.f};
+  const Ink spark=a.fullFan?Ink{1.f,.79f,.24f}:Ink{.25f,1.f,.89f};
+  const Ink pulse=mixInk(mixInk(mixInk(sun,laser,bank),sea,rise),fan,open);
+  const Ink back=mixInk(mixInk(mixInk(arch,tip,bank),indigo,rise),spark,open);
+  // Preserve the deliberately low brightness of the quiet-input path.
+  const float trim=(.395f+.605f*smooth((s.energy-.065f)*2.65f))*(1.f-.19f*solo);
+  const float level=trim*s.visible*(.56f+.21f*e.swell+.13f*s.energy+
+                     (SEGMENT.check3?.29f:.095f)*open+.076f*bank+.12f*s.flash);
+  // This rig already uses final RGB primaries. Avoid a second colour
+  // matrix and share quantisation for every truly mirrored pixel.
+  const auto emitRGB=[level](Ink c) -> uint32_t {
+    return (uint32_t(sat(c.r*level)*255.f+.5f)<<16)
+          |(uint32_t(sat(c.g*level)*255.f+.5f)<<8)
+          | uint32_t(sat(c.b*level)*255.f+.5f);
+  };
   KickColour strobe{};
   strobe.sharp=s.strobePower>0;
   strobe.gain=s.strobePower*(1.f/255.f);
+  // Project the same attack pair as the speaker. Never retrigger from BPM.
   float wave[2]={},power[2]={};
   for(unsigned k=0;k<2;k++) {
     const Wave& v=s.pulse[k];
@@ -5509,111 +5544,182 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
     wave[k]=1.05f+.93f*d;
     power[k]=v.level*(1.f-smooth((d-9.f)*.113f))*(k && !s.tandem?.38f:1.f);
   }
+  // The roof floats with the phrase. One moving point traces the arch
+  // from left to right and back as the vocal bands accumulate energy.
+  const float radius=9.7f+1.71f*e.swell+.93f*drift+.88f*e.bloom;
+  const float roofY=18.89f+1.35f*tilt-1.11f*e.note;
+  const float depthY=.62f+.058f*drift;
+  const float invRad=.5f/radius;
+  const float trace=quickSine(s.voxPhase+.37f*quickSine(e.drift));
+  const float leadX=radius*trace;
+  const float pointY=12.4f+1.8f*drift-1.4f*vocal;
+  const float orb=1.94f+1.31f*vocal+.39f*e.low+.90f*punch+1.73f*solo;
+  const float orbitR=7.85f+3.68f*solo;
+  const float orbitInv=1.f/(orbitR*orbitR);
+  const float invOrb=.5f/orb;
+  const float invSilk=1.f/(orb+.57f);
+  const float tipX=trace*orbitR*.87f;
+  const float bend=.22f*drift+.25f*solo*tilt;
+  const float crossTrim=1.f-.31f*bank*(1.f-bank);
+  const float pitch=quickCosine(s.voxPhase);
+  // Three beam origins. A snare moves the side bank, hats glint on the
+  // truss and a kick widens the angle at the central scanner.
+  const float openness=.22f+.16f*sweep+.31f*punch+.17f*e.body;
+  const float lean=.33f+.28f*tilt+.17f*clap;
+  const float slant=.06f+.32f*drift-.32f*clap;
+  const float flare=sat(.12f+.55f*s.flash+.24f*hat+.37f*open);
+  const float waveIce=.12f+.08f*second+.50f*s.flash+.31f*open;
+  // Drop envelope opens instantly, spreads outwards and then releases.
+  const float sweepOut=1.f-smooth((a.openMs-435.f)/245.f);
+  const float dropAngle=(a.fullFan?.33f:.15f)+.39f*sweepOut;
+  const float dropAim=(a.fullFan?.77f:1.04f)+.94f*sweepOut;
   for(int j=0;j<h;++j) {
     const float y=(j+.5f)*dy;
-    const bool floor=y>=22.f;
     const float z=y-22.f;
-    const float height=22.f-y;
-    const float lampA=11.9f-outer*(y-2.45f)+2.f*beamOpen*rhythm;
-    const float lampB=7.1f-inner*(y-3.45f)-1.61f*beamOpen*rhythm;
-    const float headA=roofLight*(.77f+.41f*cross)*(.12f+.88f*wash)*smooth((y-1.44f)*.92f);
-    const float headB=(.07f+.47f*groove+.39f*edge+.51f*u)*(.29f+.71f*wash)*smooth((y-2.45f)*.92f);
-    const float spread=1.f/(.82f+.012f*y);
-    const float fade=sat(.46f+.54f*(1.f-y*(1.f/25.f)));
-    const float volume=(.33f+.67f*smooth(y*.068f))*(1.f-.46f*build);
-    const float fanA=volume*(.053f+.18f*e.note+.53f*impact+.67f*u+.18f*groove)*(.24f+.76f*wash);
-    const float fanB=volume*(.026f+.67f*scissor+.56f*s.snap+.78f*u+.32f*impact);
-    const float fanC=volume*(.14f+.27f*groove+.20f*edge+.49f*build+.68f*u);
-    const float rayA=1.36f+back*height;
-    const float rayB=1.36f+high*height;
-    const float rayC=.54f+tip*height;
-    const float delta=y-11.45f;
-    const float diagonal=.51f*y-.54f+pan*1.1f;
-    const float spot=rests*(.16f+.45f*singer+.25f*e.note)*smooth((y-1.55f)*1.13f);
-    const float poolWidth=1.f/(.98f+.16f*y+.14f*sing);
-    const float roof=2.3f+.042f*y*sing;
-    const float fanD=1.8f+(1.71f+.43f*tilt)*height;
-    const float backlight=(a.fullFan?1.18f:.66f)*u+.42f*beamOpen*rhythm;
-    const float highGain=(a.fullFan?.53f:.97f)*u+.37f*scissor;
-    const float lineY=10.f+6.6f*tilt+3.1f*pan;
-    const float sweep=.51f*scissor*ridge(y-lineY,1.27f);
-    const float border=11.8f-1.5f*moveB+1.69f*beamOpen;
-    const float bulb=ridge(quickSine(1.0472f*y),.52f);
-    const float rim=1.f-smooth((fabsf(delta)-4.5f)*.31f);
-    const float trail=1.f+.9f*z;
-    const float ripple=quickSine(s.travel+y*2.35f);
+    const bool floor=z>=0.f;
+    const float height=-z;
+    const float depth=height*(1.f/22.f);
+    const float q=(y-roofY)*depthY, archY=q*q;
+    const float oy=y-pointY, orbY=oy*oy;
+    const float silk=ridge(oy*invSilk,1.f);
+    const float glow=roofLight*crossTrim*(.42f+.19f*e.swell+.19f*e.note+.12f*punch);
+    const float spot=roofLight*(.12f+.84f*vocal)*(.7f+.30f*pitch);
+    const float aura=soft*(.027f+.071f*e.swell)*ridge(y-18.f,10.3f);
+    const float rim=roofLight*(.08f+.12f*e.note+.77f*clap+.38f*punch);
+    const float light=1.f-smooth((y-roofY-1.f)*.30f);
+    const float water=floor?quickSine(s.travel+y*2.35f):0.f;
+    const float shimmer=floor?quickCosine(e.drift-y*1.72f):0.f;
     const float pool=1.f-smooth(z*.12f);
-    const float haze=floor ? 0.f : (.025f+.07f*e.swell+.062f*build)*ridge(y-18.f,10.f);
-    const float curtain=.036f*solo+.26f*build;
-    const float floorWave=.19f+.17f*s.hit+.42f*s.flash+.24f*u;
-    const float flare=sat(.15f+.55f*s.flash+.22f*edge+.31f*u);
+    const float bloom=(.46f+.54f*smooth(y*.053f));
+    const float thick=cut>.003f?1.f/(.87f+.22f*depth):1.f;
+    const float angleA=.62f+height*openness;
+    const float angleB=.62f+height*(openness+.22f+.22f*strong);
+    const float angleC=.48f+height*(.085f+.065f*tilt+.12f*clap);
+    const float angleD=fabsf(9.78f-lean*(height-3.1f));
+    const float angleE=9.78f+slant*(height-3.1f);
+    const float tower=smooth((height-2.25f)*1.14f);
+    const float bankSide=(.22f+.33f*e.air+.30f*strong+.29f*drum)*tower;
+    const float gate=height*(.66f-.613f*rise)+.51f;
+    const float cutY=18.8f-15.5f*rise;
+    const float snareY=16.f-12.f*clap;
+    const float bulbs=cut>.003f?ridge(quickSine(1.0472f*y),.52f):0.f;
+    const float scanner=ridge(y-18.92f,1.41f);
+    const float slash=clap*ridge(y-snareY,1.36f);
+    const float lamp=roofLight*(.13f+.35f*hat+.45f*drum+.31f*e.swell)*ridge(y-2.42f,1.47f);
+    const float invPool=floor ? 1.f/(6.33f+.19f*z) : 0.f;
+    const float stripLight=(.08f+.42f*e.air+.53f*punch)*ridge(y-21.42f,1.15f);
+    const float head=ridge(y-20.96f,1.63f)*flare;
+
+    const float down=9.54f-(y-2.f)*(.17f+.14f*sweep+.12f*punch);
+    const float aperture=1.2f+.054f*y;
+    const float spotWidth=soft>.003f?1.f/aperture:1.f;
+    const float lineA=1.1f+dropAngle*height;
+    const float lineB=.36f+(.052f+.19f*sweepOut)*height;
+    const float lineC=1.75f+dropAim*height;
+    const float lineD=fabsf(13.13f-height*(.85f+.69f*sweepOut));
     for(int i=0;i<=(w-1)/2;++i) {
-      const float x=15.f-(i+.5f)*dx;
-      Ink c{};
+      const float x=fabsf(15.f-(i+.5f)*dx);
+      const float xx=x*x;
+      Ink c{}, bias{};
       if(!floor) {
-        const float ax=beam30(x,fabsf(lampA),spread);
-        const float bx=beam30(x,fabsf(lampB),spread);
-        const float glow=beam30(x,rayA,.98f);
-        const float line=beam30(x,rayB,1.08f);
-        const float core=beam30(x,rayC,1.08f);
-        const float shaft=beam30(x,.34f,.74f)*curtain;
-        c=beam*(fade*headA*ax+line*fanB+haze)+hot*(fade*headB*bx+shaft);
-        c=c+laser*(fanA*glow+fanC*core+backlight*beam30(x,fanD,.86f));
-        c=c+beam*(sweep+highGain*beam30(x,diagonal,1.05f));
-        if(spot>.005f) {
-          const float cone=beam30(x,roof,poolWidth);
-          c=c+beam*(spot*cone*.38f)+hot*(spot*cone*.23f);
+        if(soft>.003f) {
+          const float d=(xx+archY-radius*radius)*invRad;
+          const float lit=beam30(d,0.f,.97f)*light;
+          const float outer=beam30(d,2.44f,1.f)*light;
+          const float inner=beam30(d,-2.62f,1.21f)*light;
+          c=arch*(glow*(lit+.21f*ridge(d,4.27f))+aura)+dusk*(rim*outer+roofLight*.27f*inner);
+          // One lit side of the arch at a time, travelling with the voice.
+          const float lead=spot*lit;
+          const float hotL=lead*ridge(x+leadX,3.8f),hotR=lead*ridge(x-leadX,3.8f);
+          const Ink sparkArc={1.f,.68f,.27f};
+          c=c+sparkArc*(.5f*(hotR+hotL));
+          bias=sparkArc*(.5f*(hotR-hotL));
+          if(x<orbitR && fabsf(oy)<orb+4.4f) {
+            const float moon=(xx+orbY-orb*orb)*invOrb;
+            const float rimLight=beam30(moon,0.f,.98f);
+            const float face=smooth((.5f-moon)*.69f);
+            const float halo=ridge(moon,3.41f);
+            c=c+sun*(soft*((.42f+.40f*vocal+.34f*punch)*rimLight+
+                    (.12f+.23f*silk+.09f*pitch)*face+.23f*halo));
+            bias=bias+gold*(soft*.29f*rimLight*pitch*x*invOrb);
+            // The rear half disappears behind the globe. A warm detail
+            // follows the voice along the nearer edge of the tilted ring.
+            const float arc=(1.f-xx*orbitInv)*(.39f+1.73f*solo);
+            const float ring=beam30(oy,arc+x*bend,1.16f);
+            const float echo=beam30(oy,arc-x*bend,1.16f);
+            const float g=soft*(.23f+.29f*vocal+.21f*solo)*smooth((orbitR-x)*.71f);
+            const float rear=g*solo*(1.f-face)*.57f;
+            const float l=g*echo+rear*beam30(oy,-arc-x*bend,1.18f);
+            const float r=g*ring+rear*beam30(oy,-arc+x*bend,1.18f);
+            c=c+pink*(.5f*(r+l));
+            bias=bias+pink*(.5f*(r-l));
+            if(solo>.04f) {
+              const float p=tipX;
+              const float gl=solo*echo*ridge(x+p,1.96f);
+              const float gr=solo*ring*ridge(x-p,1.96f);
+              c=c+sparkArc*(.58f*(gl+gr));
+              bias=bias+sparkArc*(.58f*(gr-gl));
+            }
+          }
+          if(y>1.f) {
+            const float cone=beam30(x,down,spotWidth)*(.08f+.34f*strong+.28f*drum);
+            c=c+arch*(roofLight*cone)+sun*(lamp*ridge(x-9.61f,1.57f));
+          }
         }
-        // Separate the side trusses from the downstage fan. Hats hit the
-        // small bulbs, the snare catches both wings as a single gesture.
-        if(x>6.f) {
-          const float side=beam30(x,border,.94f);
-          c=c+laser*(side*groove*(.055f+.55f*bulb*(.26f+edge)+.24f*s.snap));
+        if(cut>.003f) {
+          const float main=beam30(x,angleA,thick)*(.63f+.54f*punch+.23f*e.low);
+          const float pair=beam30(x,angleB,1.08f)*(.09f+.58f*drum+.23f*clap);
+          const float thin=beam30(x,angleC,1.14f)*(.11f+.68f*hat+.37f*clap);
+          const float left=beam30(x,angleD,1.03f)*bankSide;
+          const float right=beam30(x,angleE,1.06f)*bankSide;
+          const float cross=slash*smooth((x-2.f)*.33f);
+          const float t=cut*(.35f+.15f*clap);
+          c=c+laser*(cut*(bloom*(main+pair+thin)+.50f*(left+right)+.32f*cross));
+          bias=bias+laser*(side*t*(left-right+cross*.49f));
+          const float source=beam30(x,9.78f,.80f)*scanner;
+          const float led=beam30(x,12.58f,1.11f)*bulbs;
+          c=c+tip*(cut*(source*(.50f+.6f*punch)+led*(.023f+.79f*hat)));
         }
-        if(y<5.f) {
-          const float aLamp=ridge(x-11.9f,1.51f)*ridge(y-2.54f,1.37f);
-          const float bLamp=ridge(x-7.1f,1.48f)*ridge(y-3.50f,1.19f);
-          const float cLamp=ridge(x-2.36f,1.41f)*ridge(y-2.51f,1.22f);
-          c=c+ice*((.08f+roofLight+.35f*s.spark)*aLamp+(.21f+edge+.62f*u+.37f*focus)*cLamp);
-          c=c+hot*((.22f+.19f*solo+.5f*s.snap+.43f*u)*bLamp);
+        if(rise>.003f) {
+          // Fold a pair of cyan curtains into one fine line. A moving
+          // crest indicates the measured height of the noise, not time.
+          const float cone=beam30(x,gate,.72f);
+          const float dot=beam30(x,.50f,.46f)*ridge(y-cutY,1.88f);
+          c=c+sea*(rise*(.72f*cone+.14f*ridge(x-gate,4.f)))+
+              indigo*(rise*(.74f*beam30(x,gate*2.85f,1.f)+1.35f*dot));
         }
-        // The iris masks the haze behind it. Formants pull two highlights
-        // around the rim. Percussion never becomes a second vocal sweep.
-        if(rim>0.f && x<8.f) {
-          const float rr=x*x+delta*delta;
-          const float d=(rr-radius*radius)*diameterInv;
-          const float dot=x*a0+delta*a1;
-          const float lip=ridge(d,1.17f);
-          const float arc=ridge(dot*arcWidth,1.f);
-          const float disc=smooth((d+.74f)*.73f);
-          c=c*(1.f-.95f*masking*(1.f-disc));
-          c=c+accent*((lip*ringGain+.18f*masking*ridge(d,2.72f))*rim);
-          c=c+ice*((.31f+.85f*solo+.47f*drum)*lip*arc+
-                   .22f*e.note*ridge(d-1.86f,1.f)*ridge(dot-2.f,1.f))*masking;
-          c=c+beam*(ridge(rr,3.8f)*(.12f+.38f*build+.34f*drum+.13f*singer));
-          c=c+laser*(.62f*focus*ridge(d-2.24f,.89f)*ridge(dot,2.36f));
+        if(open>.003f) {
+          const float main=beam30(x,lineA,.89f)+.72f*beam30(x,lineC,.80f);
+          const float cross=beam30(x,lineD,.95f)+.45f*beam30(x,lineB,.91f);
+          const float low=beam30(x,1.4f+height*(2.f+1.23f*sweepOut),.72f);
+          c=c+fan*(open*(main+.75f*low+.08f*ridge(y-18.f,8.f)));
+          c=c+spark*(open*cross*(.65f+.23f*punch));
         }
         if(y>18.f) {
-          c=c+hot*(stripe*ridge(y-21.42f,1.04f)*(.27f+.7f*ridge(x-8.3f,4.6f)));
-          c=c+ice*(flare*ridge(y-20.95f,1.80f)*ridge(x-1.27f,1.48f));
+          c=c+pulse*(stripLight*(.21f+.71f*ridge(x-8.3f,4.6f))*(1.f-.8f*rise));
+          c=c+back*(head*ridge(x-1.27f,1.51f));
         }
       } else {
-        const float reflection=beam30(x,1.61f+.86f*trail+.63f*ripple,.57f)
-                              +.53f*beam30(x,.35f*trail-.34f*ripple,.71f);
-        const float tile=beam30(x,6.17f+.85f*trail,.92f);
-        c=laser*(pool*(.046f+reflection*(.16f+.15f*ripple+.38f*impact)));
-        c=c+beam*(pool*(tile*.32f+.14f*detail)*(.8f+.38f*ripple));
-        const float front=z*1.86f+.034f*x*x;
+        const float shine=beam30(x,1.f+z*.87f+.82f*water,.57f)
+                         +.73f*beam30(x,.5f+z*.32f-.65f*shimmer,.72f);
+        const float layer=beam30(x,6.42f+.91f*z+.42f*shimmer,.84f);
+        const float tail=ridge(x*invPool,1.f)*(.55f+.4f*shimmer);
+        c=pulse*(pool*(.014f+shine*(.19f+.13f*water+.32f*punch)+tail*(.20f+.39f*solo)))+
+          back*(pool*(.036f+.28f*layer)*(.8f+.38f*water));
+        const float front=z*1.86f+.034f*xx;
         for(unsigned k=0;k<2;k++) if(power[k]>0.f) {
           const float d=front-wave[k];
-          c=c+(k==0?hot:beam)*(power[k]*(.94f*ridge(d,1.83f)+.21f*ridge(d,4.f)));
-          c=c+ice*(power[k]*floorWave*ridge(d+.15f,1.33f));
+          c=c+(k==0?pulse:back)*(power[k]*(.94f*ridge(d,1.83f)+.21f*ridge(d,4.f)));
+          c=c+back*(power[k]*waveIce*ridge(d+.15f,1.33f));
         }
       }
-      uint32_t rgb=out.pixel(c);
-      if(strobe.sharp) rgb=strobe.apply(rgb);
-      SEGMENT.setPixelColorXY(i,j,rgb);
-      if(i!=w-1-i) SEGMENT.setPixelColorXY(w-1-i,j,rgb);
+      const bool mid=i==w-1-i;
+      const bool dual=!floor && !mid && (bias.r!=0.f || bias.g!=0.f || bias.b!=0.f);
+      uint32_t l=emitRGB(dual?c+bias*(-1.f):c);
+      uint32_t r=dual?emitRGB(c+bias):l;
+      if(strobe.sharp) { l=strobe.apply(l); r=strobe.apply(r); }
+      SEGMENT.setPixelColorXY(i,j,l);
+      if(!mid) SEGMENT.setPixelColorXY(w-1-i,j,r);
     }
   }
 }
@@ -5628,9 +5734,496 @@ static void stage30() {
   lightRig30(s);
 }
 
+// 5.7 | C.K Cząsteczki. A musical ball-and-stick sculpture. The colours
+// are a score for instruments, not a prediction of chemical reactions.
+enum Element57 : uint8_t { Oxygen57, Carbon57, Nitrogen57, Sulfur57, Hydrogen57 };
+struct Atom57 {
+  float x,y,z,fade;
+  uint8_t kind;
+};
+struct Molecule57 {
+  Page30 image;
+  Atom57 dot[10];
+  float activity[5], store, closeRing, stretch, angle, elevation;
+  float tired[10], burst, spin;
+  uint32_t timbre;
+  uint8_t branch, lead;
+  bool primed;
+};
+static constexpr Tint30 spectrum57[5]={
+  {255,18,42},{171,37,255},{16,102,255},{255,175,8},{101,246,255}
+};
+static inline float mix57(float a,float b,float q) { return a+(b-a)*q; }
+// Smooth coverage for an emissive ball, with the highlight shifted
+// towards the light. The falloff is evaluated only in its bounding box.
+static void bead57(Page30& p,float x,float y,float radius,Tint30 tint,float gain) {
+  if(gain<.003f || radius<.12f) return;
+  const float extent=radius*1.78f+.57f;
+  const int left=limit30(int(x-extent),0,29),right=limit30(int(x+extent+1.f),0,29);
+  const int top=limit30(int(y-extent),0,29),bottom=limit30(int(y+extent+1.f),0,29);
+  const float inv=1.f/radius;
+  const float scale=1.f/(.56f+radius*.53f);
+  for(int j=top;j<=bottom;++j) {
+    const float v=(j-y)*inv;
+    for(int i=left;i<=right;++i) {
+      const float u=(i-x)*inv;
+      const float r2=u*u+v*v;
+      const float rim=sat((1.29f-r2)*(.72f*radius+.14f));
+      const float cloud=sat(1.f-r2*.218f);
+      const float spec=sat(1.f-((u+.32f)*(u+.32f)+(v+.30f)*(v+.30f))*1.78f);
+      const float a=cloud*cloud*(.285f+.14f*scale)+rim*(1.f-.35f*v);
+      if(a>.003f) add30(p,i,j,tint,int(256.f*gain*a));
+      if(spec>.01f) add30(p,i,j,{255,235,206},int(196.f*gain*spec*spec));
+    }
+  }
+}
+// Subpixel, additive line raster. Every stroke can carry two independent
+// impulses, even if the second onset lands before the first leaves.
+static void bond57(Page30& p,const Env& s,const Atom57& a,const Atom57& b,float attach,int hop) {
+  if(attach<.015f) return;
+  const float vx=b.x-a.x,vy=b.y-a.y;
+  const float length=sqrtf(vx*vx+vy*vy);
+  if(length<.7f) return;
+  const int pieces=limit30(int(1.54f*length+1.f),2,64);
+  const float inv=1.f/pieces;
+  const float power=attach*(.49f+.16f*s.music.note+.13f*s.music.voice+.14f*s.snap);
+  const auto left=spectrum57[a.kind], right=spectrum57[b.kind];
+  const float r0=(s.pulse[0].radius-4.23f)*.265f;
+  const float r1=(s.pulse[1].radius-4.23f)*.265f;
+  for(int k=0;k<=pieces;++k) {
+    const float t=k*inv;
+    float x=a.x+t*vx,y=a.y+t*vy;
+    if(x<0.f || y<0.f || x>=29.f || y>=29.f) continue;
+    const int ix=int(x),iy=int(y);
+    const int ax=int((x-ix)*256.f),ay=int((y-iy)*256.f);
+    const float wave=s.pulse[0].level*ridge(hop+t-r0,.58f)+
+                     s.pulse[1].level*ridge(hop+t-r1,.53f);
+    const int q=int(182.f*(power+1.34f*attach*wave));
+    const Tint30 c=blend30(blend30(left,right,int(t*256.f)),{168,213,255},112);
+    add30(p,ix,iy,c,(q*(256-ax)*(256-ay))>>16);
+    add30(p,ix+1,iy,c,(q*ax*(256-ay))>>16);
+    add30(p,ix,iy+1,c,(q*(256-ax)*ay)>>16);
+    add30(p,ix+1,iy+1,c,(q*ax*ay)>>16);
+  }
+}
+static inline uint8_t loudest57(const float *v) {
+  uint8_t n=0;
+  for(unsigned k=1;k<5;k++) if(v[k]>v[n]) n=k;
+  return n;
+}
+static void react57(Molecule57& a,const Env& s,const Bands& b,float dt,bool live) {
+  const Expression& e=s.music;
+  const bool spectral=live && b.kind==2;
+  const bool audible=spectral && (b.low+b.sub+b.bodyLow+b.vocal+b.air+b.top+b.body+b.crack>.002f);
+  const bool hit=spectral && mark30(s);
+  const bool snap=spectral && !s.snapAge && s.snap>.23f;
+  const bool tick=spectral && !s.sparkAge && s.spark>.19f;
+  const bool note=spectral && !s.chordAge && s.chord>.15f;
+  const bool drop=spectral && cueNow30(s);
+  const float lift=fmaxf(s.hit,rollPulse(s,161.f));
+  // The chosen atom at a new site comes from a heard band. The envelope
+  // outlives that band by a short time so a single hat can actually bind.
+  float v[5]={sat(fmaxf(b.low,b.sub)*1.21f+.72f*lift),
+              sat(1.98f*b.body+.64f*b.bodyLow+.40f*s.chord),
+              sat(1.86f*b.vocal+.24f*e.voice),
+              sat(1.73f*b.crack+.79f*s.snap),
+              sat(1.97f*b.air+.63f*b.top+.77f*s.spark)};
+  if(audible) {
+    a.timbre=note30(b);
+    for(int k=0;k<5;++k) {
+      const float x=v[k];
+      a.activity[k]=fmaxf(x,a.activity[k]*fmaxf(0.f,1.f-1.42f*dt));
+    }
+    const bool debut=!a.primed;
+    if(debut || hit || snap || tick || note) {
+      a.lead=hit?Oxygen57:snap?Sulfur57:tick?Hydrogen57:note?Carbon57:loudest57(v);
+    }
+    if(debut) { a.primed=true; a.angle=.18f; a.store=.18f; }
+    // Growth consumes actual attacks or sustained simultaneous notes.
+    // A long breakdown dissolves branches before opening the hexagon.
+    const float range=a.activity[0]+a.activity[1]+a.activity[2]+a.activity[3]+a.activity[4];
+    const float binding=smooth((range-.61f)*.51f);
+    const float aim=.54f+1.12f*e.swell+1.27f*binding+(s.music.stage.rhythm?1.46f:0.f)
+                   +.81f*e.air+.7f*e.body;
+    const float add=(hit?.64f:0.f)+(snap?.37f:0.f)+(tick?.195f:0.f)+(note?.215f:0.f);
+    a.store=lowOf(9.8f,track(a.store,aim,dt,1.1f,s.music.stage.rhythm?.81f:1.74f)+add);
+    if(drop) a.store=highOf(7.7f,a.store);
+
+    if(snap && !hit) a.branch=uint8_t(a.branch^1u);
+    if(drop) a.burst=1.f;
+    const float closure=smooth((a.store-4.52f)*.68f)*
+          sat(.08f+.55f*e.low+.43f*e.voice+.37f*e.body+.24f*lift);
+    a.closeRing=track(a.closeRing,closure,dt,4.23f,2.24f);
+    a.stretch=track(a.stretch,sat(.60f*e.voice+.48f*e.note+.26f*e.air),dt,3.f,2.5f);
+    const float sign=a.branch?-1.f:1.f;
+    a.spin=track(a.spin,sign,dt,3.f,3.f);
+    a.angle=wrap(a.angle+dt*a.spin*(.39f*e.swell+.47f*e.note+.32f*e.voice+
+                    1.48f*lift+.84f*s.snap+.37f*e.air),tau);
+    a.elevation=wrap(a.elevation+dt*(.68f*e.body+.45f*e.low+.46f*e.air+.52f*e.voice),tau);
+  }
+  a.burst=track(a.burst,0.f,dt,3.8f,3.8f);
+  // A bent three-atom cluster grows into a chain, then closes and sprouts
+  // branches. The backbone stays coherent while the graph moves in 3D.
+  static constexpr float chain[10][2]={
+    {0.f,0.f},{-5.45f,-4.f},{5.45f,-4.f},{-10.6f,.46f},{10.6f,.46f},
+    {-7.6f,6.65f},{-3.13f,-10.07f},{3.13f,-10.07f},{7.25f,6.81f},{-.1f,9.95f}
+  };
+  static constexpr float ring[10][2]={
+    {0.f,6.38f},{-5.84f,3.4f},{5.84f,3.4f},{-5.84f,-3.4f},{5.84f,-3.4f},
+    {0.f,-6.38f},{-10.55f,6.38f},{10.55f,6.38f},{10.55f,-6.38f},{0.f,-12.1f}
+  };
+  static constexpr uint8_t choices[10]={0,1,2,3,4,1,4,2,3,4};
+  const float turn=quickSine(a.angle),c=quickCosine(a.angle);
+  const float ty=.56f*quickSine(a.elevation), cy=quickCosine(ty),sy=quickSine(ty);
+  const float tx=.37f*quickCosine(a.elevation*2.f),cx=quickCosine(tx),sx=quickSine(tx);
+  const float expand=.92f+.058f*e.swell+.068f*lift+.055f*a.burst;
+  const float grow=smooth((a.store-1.81f)*.42f);
+  const float close=a.closeRing;
+  const float dx=1.09f*quickSine(e.drift)*e.swell,dy=.94f*quickCosine(e.drift)*e.swell;
+  const uint8_t dominant=loudest57(a.activity);
+  for(int i=0;i<10;++i) {
+    Atom57& atom=a.dot[i];
+    float q=i==0?1.f:smooth((a.store-float(i)+.9f)*1.2f);
+    if(!a.primed) q=i==0?1.f:0.f;
+    if(i>5) {
+      // Branch tips detach when their own band leaves the mix.
+      q*=smooth((a.activity[choices[i]]-.035f)*3.66f);
+    }
+    const bool joining=q>.05f && atom.fade<=.004f;
+    if(atom.fade<=.004f && q<=.05f) {atom.fade=0.f; continue;}
+    if(joining) {
+      const unsigned salt=(a.timbre>>(i*3))&7u;
+      const float phi=(.619f*i+.032f*salt)*tau;
+      atom.x=i?14.5f+16.65f*quickCosine(phi):14.5f;
+      atom.y=i?14.5f+16.65f*quickSine(phi):14.5f;
+      atom.z=0.f;
+      const int preferred=choices[i];
+      atom.kind=a.activity[preferred]>.22f?preferred:(a.activity[a.lead]>.19f?a.lead:dominant);
+      a.tired[i]=0.f;
+    }
+    if(audible && a.activity[atom.kind]<.12f) a.tired[i]=lowOf(1.f,a.tired[i]+dt);
+    else a.tired[i]=0.f;
+    const bool replace=audible && a.tired[i]>.19f &&
+                        (hit || tick || snap || note || a.activity[dominant]>.38f);
+    if(replace) {atom.kind=(hit || tick || snap || note)?a.lead:dominant; a.tired[i]=0.f;}
+    if(i>5 && q>.3f && a.activity[choices[i]]>.11f) atom.kind=choices[i];
+    if(hit && i==0) atom.kind=Oxygen57;
+    if(tick && i==4 && !hit) atom.kind=Hydrogen57;
+    if(snap && i==3) atom.kind=Sulfur57;
+    if(note && i==1) atom.kind=Carbon57;
+    if(spectral && i==2 && b.vocal>.22f && e.voice>.45f) atom.kind=Nitrogen57;
+    float x=mix57(chain[i][0],ring[i][0],close);
+    float y=mix57(chain[i][1]+(2.2f-2.f*grow),ring[i][1],close);
+    if(i>0) {
+      const float swell=(1.f-grow)*.38f;
+      x*=1.f+swell;
+      y*=.82f+.23f*a.stretch+swell;
+    }
+    const float u=x*c-y*turn,v=x*turn+y*c;
+    const float z0=(i%2?1.f:-1.f)*(1.f+.96f*e.note)*grow;
+    const float yy=v*cx-z0*sx,zz=v*sx+z0*cx;
+    const float depth=u*sy+zz*cy;
+    const float scale=expand*39.f/(39.f-depth);
+    const float targetX=14.5f+dx+(u*cy-zz*sy)*scale;
+    const float targetY=14.5f+dy+yy*scale;
+    const float k=joining && !i ? 1.f:sat(dt*(3.25f+4.98f*atom.fade+1.4f*lift));
+    atom.x=mix57(atom.x,targetX,k);atom.y=mix57(atom.y,targetY,k);
+    atom.z=mix57(atom.z,depth,k);
+    atom.fade=track(atom.fade,q,dt,10.4f,5.5f);
+    if(!i && joining) atom.fade=1.f;
+    if(atom.fade<.006f&&q<.01f) atom.fade=0.f;
+  }
+  // Two small projected separation passes preserve visible bonds even
+  // when a front atom passes over a rear one in the rotating structure.
+  for(int pass=0;pass<2;++pass) for(int j=0;j<10;++j) {
+    Atom57& pt=a.dot[j]; if(pt.fade<.03f) continue;
+    for(int k=0;k<j;k++) {
+      Atom57& nearPt=a.dot[k]; if(nearPt.fade<.03f) continue;
+      const float vx=pt.x-nearPt.x,vy=pt.y-nearPt.y;
+      const float r2=vx*vx+vy*vy;
+      const float room=(j<6?5.56f:4.96f);
+      if(r2>=room*room) continue;
+      const float q=.34f*sat(dt*38.f)*(room/sqrtf(r2+.004f)-1.f)*pt.fade*nearPt.fade;
+      pt.x+=vx*q;pt.y+=vy*q;nearPt.x-=vx*q;nearPt.y-=vy*q;
+    }
+  }
+}
+static void atoms57(Molecule57& a,const Env& s,const Bands& b,float dt,bool live) {
+  if(s.visible<=0.f) {
+    if(!s.awake && (a.primed || a.dot[0].fade>0.f)) memset(&a,0,sizeof(a));
+    SEGMENT.fill(BLACK);return;
+  }
+  if(dt>0.f && (live || !a.primed)) react57(a,s,b,dt,live);
+  Page30& p=a.image;
+  memset(&p,0,sizeof(p));
+  const float hit=fmaxf(s.hit,rollPulse(s,161.f));
+  // Free particles approach the cluster from the side that emitted them.
+  // Its spin and all incoming motion are integrals of the live sound.
+  for(int j=0;j<15;++j) {
+    const int m=j%5;
+    const float energy=a.activity[m];
+    if(energy<.11f) continue;
+    const float t=(a.elevation*(2.f+m%2)+j*2.39996f)*(1.f/tau);
+    const float phase=t-float(int(t));
+    const float r=16.95f-8.52f*phase;
+    const float theta=j*2.40f+a.angle+.67f*phase;
+    const float x=14.5f+r*quickCosine(theta),y=14.5f+r*quickSine(theta);
+    const float light=energy*(.1f+.49f*phase)*(1.f-smooth((phase-.78f)*4.55f));
+    glow30(p,int(x+.5f),int(y+.5f),spectrum57[m],int(256.f*light));
+  }
+  static constexpr uint8_t parent[10]={0,0,0,1,2,3,1,2,4,5};
+  static constexpr uint8_t hops[10]={0,0,0,1,1,2,1,1,2,3};
+  uint8_t sorted[10];unsigned n=0;
+  for(unsigned i=0;i<10;++i) {
+    const Atom57& pt=a.dot[i];if(pt.fade<.006f) continue;
+    if(i>0) {
+      const auto &base=a.dot[parent[i]];
+      const float q=smooth((pt.fade-.13f)*1.40f)*base.fade;
+      bond57(p,s,base,pt,q,hops[i]);
+    }
+    unsigned j=n++;
+    while(j && a.dot[sorted[j-1]].z>pt.z) {sorted[j]=sorted[j-1];--j;}
+    sorted[j]=uint8_t(i);
+  }
+  bond57(p,s,a.dot[4],a.dot[5],a.closeRing*a.dot[4].fade*a.dot[5].fade,2);
+  static constexpr float sizes[]={1.82f,1.57f,1.66f,1.51f,1.19f};
+  const float response[]={sat(.35f*s.music.low+.98f*hit),sat(.51f*s.music.note+.71f*s.chord),
+                          s.music.voice,sat(.16f*s.presence+.97f*s.snap),sat(.24f*s.music.air+.88f*s.spark)};
+  for(unsigned j=0;j<n;++j) {
+    const Atom57& pt=a.dot[sorted[j]];
+    const float depth=sat(.49f+.062f*pt.z);
+    const int k=pt.kind;
+    const float bright=(.48f+.46f*depth+.44f*response[k]+.22f*a.burst)*pt.fade;
+    const float r=sizes[k]*(.82f+.23f*depth+.24f*response[k]+(sorted[j]==0?.12f:0.f));
+    bead57(p,pt.x,pt.y,r,spectrum57[k],bright);
+  }
+  const float level=s.visible*(.36f+.64f*smooth(s.energy*2.73f));
+  present30(p,unsigned(level*256.f+.5f));
+}
+
+// 5.7 | C.K Piasek Chladniego. Each WLED band excites one approximate
+// square-plate standing wave. This is a modal visualisation, not a
+// calibrated plate or a pitch meter. No assumed sample rate or extra FFT.
+struct Resonance57 { uint8_t m,n; int8_t sign; };
+static constexpr Resonance57 modes57[16]={
+  {0,2, 1},{1,3, 1},{0,4,-1},{2,4, 1},{2,4,-1},{1,5, 1},
+  {1,5,-1},{3,5, 1},{2,6, 1},{3,5,-1},{4,6, 1},{1,7,-1},
+  {3,7, 1},{5,7,-1},{2,8, 1},{4,8,-1}
+};
+struct Dust57 { float x,y; };
+struct Plate57 {
+  // Mirror the quadrant. Mass is in units of 1/1024 mean pixel.
+  uint16_t mass[225], next[225];
+  uint8_t field[225], before[225], desired[225], sparks[225];
+  Dust57 grains[80];
+  float fast[16], bed[16], mix, hold, proof, kick, tint, treble;
+  uint32_t seed;
+  uint8_t active, possible, previous;
+  bool ready, hasSpectrum;
+};
+// The magnitude of cos(m*pi*x)*cos(n*pi*y) +/- cos(n*pi*x)*cos(m*pi*y)
+// is symmetric under both reflections when m and n have the same parity.
+// Convert its distance from zero to a line thickness using its gradient.
+// Evaluate only on a real mode change, in the triangular eighth of the plate.
+static void nodes57(uint8_t *dest,uint8_t band) {
+  const Resonance57 mode=modes57[band];
+  const float km=mode.m*(tau/60.f),kn=mode.n*(tau/60.f);
+  float ca[15],cb[15],da[15],db[15];
+  for(int j=0;j<15;j++) {
+    const float x=14.5f-j;
+    ca[j]=quickCosine(km*x); cb[j]=quickCosine(kn*x);
+    da[j]=-km*quickSine(km*x); db[j]=-kn*quickSine(kn*x);
+  }
+  for(int i=0;i<15;i++)for(int j=0;j<=i;j++) {
+    const float f=ca[i]*cb[j]+mode.sign*cb[i]*ca[j];
+    const float fx=da[i]*cb[j]+mode.sign*db[i]*ca[j];
+    const float fy=ca[i]*db[j]+mode.sign*cb[i]*da[j];
+    const float slope=fx*fx+fy*fy+.00053f;
+    const float d2=f*f/slope;
+    const float value=1.f/(1.f+d2*2.44f);
+    const uint8_t v=uint8_t(value*255.f+.5f);
+    dest[i*15+j]=dest[j*15+i]=v;
+  }
+}
+static void pour57(Plate57& p) {
+  p.ready=true; p.active=0; p.possible=0; p.seed=131u;
+  p.mix=1.f;
+  nodes57(p.desired,0);
+  for(unsigned i=0;i<225;i++) {
+    p.mass[i]=1024u; p.field[i]=p.before[i]=p.desired[i];
+  }
+  for(auto& d:p.grains) {
+    d.x=float(turn30(p.seed,11u)%15000u)*.001f;
+    d.y=float(turn30(p.seed,27u)%15000u)*.001f;
+  }
+}
+static void listenPlate57(Plate57& p,const Env& s,const Bands& b,float dt) {
+  if(b.kind!=2) return;
+  // Gentle compensation for the common bass-heavy live microphone.
+  static constexpr float weight[16]={.88f,.8f,.65f,.63f,.89f,1.13f,1.11f,1.10f,
+                                       1.07f,1.01f,.92f,1.16f,1.26f,1.10f,1.f,1.f};
+  uint8_t best=0;
+  float top=0.f,current=0.f,level=0.f,centre=0.f;
+  for(unsigned k=0;k<16;k++) {
+    float x=b.bins[k];
+    p.fast[k]=track(p.fast[k],x,dt,8.7f,4.05f);
+    p.bed[k]=track(p.bed[k],p.fast[k],dt,1.44f,1.08f);
+    const float a=p.fast[k];
+    const float score=a*weight[k]*(1.f+.69f*highOf(0.f,a-p.bed[k])/(a+22.f));
+    if(k==p.active) current=score;
+    if(score>top) {top=score;best=uint8_t(k);}
+    centre+=k*score;
+    level+=score;
+  }
+  p.tint=track(p.tint,centre/((level+1.f)*15.f),dt,3.8f,2.4f);
+  p.hold=highOf(0.f,p.hold-dt);
+  if(top<=3.5f) {p.proof=0.f;return;}
+  if(!p.hasSpectrum) {
+    p.active=best; p.possible=best; p.previous=best; p.mix=1.f; p.hold=.66f;
+    nodes57(p.desired,best); p.hasSpectrum=true;
+  } else if(best!=p.active && top>current*1.18f+2.f) {
+    if(p.possible!=best) {p.possible=best;p.proof=0.f;}
+    p.proof+=dt*lowOf(2.40f,top/(current+2.f));
+    // A held new tone can take over early if the previous one is gone.
+    // Even a drop needs spectral evidence. The lock only prevents chatter.
+    if(p.proof>.41f && (p.hold<=0.f || (p.hold<.53f && current<top*.18f))) {
+      memcpy(p.before,p.field,sizeof(p.before));
+      nodes57(p.desired,best);
+      p.previous=p.active;p.active=best;p.proof=0.f;p.mix=0.f;p.hold=1.18f;
+    }
+  } else p.proof=highOf(0.f,p.proof-1.6f*dt);
+  p.treble=track(p.treble,highOf(s.spark,s.music.air*.48f),dt,16.f,6.1f);
+  if(mark30(s)) p.kick=highOf(p.kick,.58f+.42f*s.pulse[0].level);
+}
+// Pairwise transfers are simultaneous. No grains are created when the
+// dominant tone changes. A noisy attack temporarily loosens the deposits.
+// The field points towards quiet nodes. Equal potential levels diffuse.
+static void settle57(Plate57& p,int rate,int scatter) {
+  memcpy(p.next,p.mass,sizeof(p.next));
+  const auto flow=[&](int a,int b) {
+    const int delta=int(p.field[b])-p.field[a];
+    const int push=delta>0?delta*int(p.mass[a]):delta*int(p.mass[b]);
+    const int f=(push*rate+(int(p.mass[a])-p.mass[b])*scatter)/65536;
+    p.next[a]=uint16_t(int(p.next[a])-f);
+    p.next[b]=uint16_t(int(p.next[b])+f);
+  };
+  for(int y=0;y<15;y++)for(int x=0;x<15;x++) {
+    const int k=x+y*15;
+    if(x<14) flow(k,k+1);
+    if(y<14) flow(k,k+15);
+  }
+  memcpy(p.mass,p.next,sizeof(p.mass));
+}
+static inline float bounce57(float v) {
+  return v<0.f?-v:(v>=15.f?29.999f-v:v);
+}
+// Individual highlights migrate through the same potential as the bulk
+// sand. Their random walk dies away after the wave has settled.
+static void trace57(Plate57& p,float dt,float shake,bool scatter) {
+  memset(p.sparks,0,sizeof(p.sparks));
+  const float hop=lowOf(1.f,dt*30.f);
+  for(auto& d:p.grains) {
+    const int i=limit30(int(d.x),0,14),j=limit30(int(d.y),0,14);
+    const int k=i+15*j;
+    const uint32_t bits=turn30(p.seed,k);
+    const int gx=p.field[k+(i<14)]-p.field[k-(i>0)];
+    const int gy=p.field[k+15*(j<14)]-p.field[k-15*(j>0)];
+    const float drift=hop*(.0028f-.0025f*shake);
+    const float jump=hop*(.017f+shake*1.12f+.47f*(1.f-p.mix))+(scatter?1.09f:0.f);
+    const float vx=(int(bits&1023u)-512)*(1.f/512.f);
+    const float vy=(int((bits>>10)&1023u)-512)*(1.f/512.f);
+    d.x=bounce57(d.x+gx*drift+vx*jump);
+    d.y=bounce57(d.y+gy*drift+vy*jump);
+    const int at=limit30(int(d.x),0,14)+15*limit30(int(d.y),0,14);
+    p.sparks[at]=cap30(p.sparks[at]+139);
+  }
+}
+static void evolve57(Plate57& p,const Env& s,const Bands& b,float dt) {
+  listenPlate57(p,s,b,dt);
+  p.mix=lowOf(1.f,p.mix+dt*(2.42f+.66f*s.music.swell+.31f*s.music.air));
+  const int t=int(smooth(p.mix)*256.f+.5f);
+  for(int k=0;k<225;++k) p.field[k]=uint8_t((p.before[k]*(256-t)+p.desired[k]*t+128)>>8);
+  const bool hit=mark30(s) && b.kind==2;
+  const float shake=sat(.71f*p.kick+.13f*s.snap+.28f*(1.f-p.mix));
+  const int passes=dt>.044f?3:(dt>.023f?2:1);
+  const float work=lowOf(1.f,dt*60.f/passes);
+  const int rate=int(work*(40.f-27.f*shake));
+  const int scatter=int(work*(970.f+6360.f*shake));
+  for(int n=0;n<passes;++n) settle57(p,rate,scatter);
+  trace57(p,dt,shake,hit);
+  p.kick=track(p.kick,0.f,dt,11.f,11.f);
+}
+// A restrained colour for each resonance: amber low, copper, violet,
+// then cool blue high. Only the brightest grains pick up a pale edge.
+struct Palette57 {
+  Ink fog,sand,tip;
+  float flare, power, fleck, gain, halo;
+};
+static Palette57 prepareSand57(const Plate57& p,const Env& s) {
+  Palette57 f{};
+  const float mode=mix57(float(p.previous),float(p.active),smooth(p.mix));
+  const float tone=sat(p.tint*.47f+.054f*mode);
+  const float warm=smooth((tone-.135f)*2.52f);
+  const float cool=smooth((tone-.421f)*3.11f);
+  f.fog=mixInk({.85f,.064f,.004f},{.16f,.018f,.73f},warm);
+  f.sand=mixInk(mixInk({1.f,.54f,.041f},{1.f,.085f,.245f},warm),{.014f,.71f,1.f},cool);
+  f.tip=mixInk({1.f,.83f,.28f},{.25f,1.f,.98f},cool);
+  f.flare=p.kick*(.7f+.30f*s.zoom);
+  f.power=(.63f+.24f*s.music.swell+.10f*s.music.note+.15f*f.flare);
+  f.fleck=.099f+.27f*p.treble+1.06f*f.flare+.68f*(1.f-p.mix);
+  f.gain=s.visible*(.37f+.63f*smooth(s.energy*2.56f));
+  f.halo=.36f+.15f*s.music.voice;
+  return f;
+}
+static inline uint32_t sandPixel57(const Plate57& p,const Palette57& f,int k) {
+  const float density=lowOf(2.94f,p.mass[k]*(1.f/1024.f));
+  const float node=p.field[k]*(1.f/255.f);
+  const float grain=p.sparks[k]*(1.f/255.f);
+  const float line=sat((node-.048f)*1.085f);
+  const float body=(.192f+.362f*density)*line;
+  const float speck=grain*(f.fleck+.255f*node);
+  const float halo=node*(1.f-node)*f.halo;
+  Ink c=f.fog*halo+f.sand*(f.power*body)+f.tip*(.092f*body*body+speck);
+  const Colour light={1.f,0.f,0.f,f.gain};
+  return light.pixel(c);
+}
+static void sand57(Plate57& p,const Env& s,const Bands& b,float dt,bool live) {
+  if(s.visible<=0.f) {
+    if(!s.awake && p.ready) memset(&p,0,sizeof(p));
+    SEGMENT.fill(BLACK);return;
+  }
+  if(!p.ready) pour57(p);
+  if(dt>0.f && live && b.kind==2) {
+    evolve57(p,s,b,dt);
+  } else if(dt>0.f) {
+    // No FFT frame can confirm a new resonance, light a new grain
+    // or prolong a kick when playback pauses.
+    p.proof=0.f;p.kick=track(p.kick,0.f,dt,11.f,11.f);
+    p.treble=track(p.treble,0.f,dt,6.f,6.f);
+  }
+  const Palette57 palette=prepareSand57(p,s);
+  const int w=SEG_W,h=SEG_H;
+  for(int j=0;j<(h+1)/2;++j) {
+    const int y=14-(h==30?j:((60*j+30)/(2*h)));
+    const int row=15*limit30(y,0,14);
+    for(int i=0;i<(w+1)/2;++i) {
+      const int x=14-(w==30?i:((60*i+30)/(2*w)));
+      uint32_t rgb=sandPixel57(p,palette,row+limit30(x,0,14));
+      SEGMENT.setPixelColorXY(i,j,rgb);
+      if(i!=w-1-i) SEGMENT.setPixelColorXY(w-1-i,j,rgb);
+      if(j!=h-1-j) {
+        SEGMENT.setPixelColorXY(i,h-1-j,rgb);
+        if(i!=w-1-i) SEGMENT.setPixelColorXY(w-1-i,h-1-j,rgb);
+      }
+    }
+  }
+}
+
 static void render(uint8_t startMode) {
   if(!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
   const int w=SEG_W,h=SEG_H;
+  if(startMode==modeAtoms) { studioFrame<Molecule57>(startMode,atoms57); return; }
+  if(startMode==modeSand) { studioFrame<Plate57>(startMode,sand57); return; }
   if(startMode==modeStage) { stage30(); return; }
   if(startMode==modeEclipse) { eclipse30(); return; }
   if(startMode>=modePaint) { studioRender(startMode); return; }
@@ -5775,6 +6368,11 @@ static const char i30_eclipse_name[] PROGMEM = "C.K Zaćmienie@,Czułość stopy
 static void mode_i30_stage() { Infinity30::render(Infinity30::modeStage); }
 static const char i30_stage_name[] PROGMEM = "C.K Realizator@,Czułość stopy,,,Strobo od 60%,,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1";
 
+static void mode_i30_atoms() { Infinity30::render(Infinity30::modeAtoms); }
+static const char i30_atoms_name[] PROGMEM = "C.K Cząsteczki@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
+static void mode_i30_sand() { Infinity30::render(Infinity30::modeSand); }
+static const char i30_sand_name[] PROGMEM = "C.K Piasek Chladniego@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
+
 /////////////////////
 //  UserMod Class  //
 /////////////////////
@@ -5813,6 +6411,8 @@ class UserFxUsermod : public Usermod {
     strip.addEffect(255, &mode_i30_life, i30_life_name);
     strip.addEffect(255, &mode_i30_eclipse, i30_eclipse_name);
     strip.addEffect(255, &mode_i30_stage, i30_stage_name);
+    strip.addEffect(255, &mode_i30_atoms, i30_atoms_name);
+    strip.addEffect(255, &mode_i30_sand, i30_sand_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
