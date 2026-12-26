@@ -1615,13 +1615,14 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 5.9 PL. All eighteen effects share one music engine.
+// Infinity30 | 6.0 PL. All twenty effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
 constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeDisco=10;
 constexpr uint8_t modePaint=11, modeLife=12, modeEclipse=13, modeStage=14;
-constexpr uint8_t modeAtoms=15, modeSand=16, modeRoom=17, modeCount=18, mixCount=11;
+constexpr uint8_t modeAtoms=15, modeSand=16, modeRoom=17;
+constexpr uint8_t modeMeter=18, modeNova=19, modeCount=20, mixCount=11;
 constexpr float tau = 6.28318530718f;
 struct Wave {
   float radius, velocity, level;
@@ -2384,6 +2385,11 @@ static bool risingNoise(Riser& r,const Bands& b,uint32_t gap,bool live) {
   return true;
 }
 
+static inline float level60(const Bands& b) {
+  float levelNow=fmaxf(fmaxf(b.low,.88f*b.sub),fmaxf(.85f*b.bodyLow,.85f*b.body));
+  levelNow=fmaxf(levelNow,fmaxf(fmaxf(.85f*b.vocal,.76f*b.crack),fmaxf(.67f*b.air,.57f*b.top)));
+  return levelNow;
+}
 static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first) {
   Bands b=input;
   const uint32_t gap=now-s.last;
@@ -2395,8 +2401,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   const float colourGain=colourControl(id)/185.f;
   const float sens=SEGMENT.intensity/255.f;
   const float gate=.122f-.100f*sens;
-  float levelNow=fmaxf(fmaxf(b.low,.88f*b.sub),fmaxf(.85f*b.bodyLow,.85f*b.body));
-  levelNow=fmaxf(levelNow,fmaxf(fmaxf(.85f*b.vocal,.76f*b.crack),fmaxf(.67f*b.air,.57f*b.top)));
+  float levelNow=level60(b);
   // Preserve the original gate and its history for the attack detector.
   // Keeping an image lit must not lower the kick threshold on the next beat.
   const bool stable=first || (b.kind==s.inputKind && gap<=300u);
@@ -2979,7 +2984,7 @@ static inline float sceneBlend(const Env& s) {
 }
 // Blend the two response profiles along with the actual scene transition.
 static inline float accentAmount(const Env& s) {
-  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f,0.f,0.f,0.f};
+  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f,0.f,0.f,0.f,0.f,0.f};
   const float before=weight[s.origin];
   return before+(weight[s.active]-before)*sceneBlend(s);
 }
@@ -5546,14 +5551,251 @@ static inline __attribute__((always_inline)) float beam30(float x,float axis,flo
   const float q=sat(1.f-.12f*d*d);
   return v*v+.094f*q*q;
 }
-static void __attribute__((noinline)) lightRig30(const Env& s) {
+static inline Ink dyes60(unsigned style,bool alternate) {
+  static constexpr Ink duo[5][2]={
+   {{.032f,.53f,1.f},{1.f,.04f,.36f}},
+   {{1.f,.070f,.015f},{1.f,.62f,.039f}},
+   {{.015f,1.f,.71f},{.145f,.12f,1.f}},
+   {{1.f,.12f,.62f},{1.f,.53f,.09f}},
+   {{.42f,.04f,1.f},{.01f,.87f,.98f}}};
+  return duo[style%5u][alternate?1:0];
+}
+// 6.0 | Per-segment score. Remember six short, ordered patterns of the
+// input spectrum, plus their colours and the shape of the beam banks.
+// No sound samples, file access or cross-segment static state.
+struct Slice60 { uint8_t band[8], drums, crest; };
+struct Motif60 {
+  Slice60 note[4];
+  uint8_t style, beams, angle, use;
+};
+struct Score60 {
+  Ink primary,secondary;
+  Motif60 library[6];
+  Slice60 recent[4];
+  uint32_t lastFrame;
+  uint16_t sums[8], span, since, pendingMs, hole;
+  uint8_t strikes, high, filled, size, active, candidate, votes, style, different;
+  bool recall, changed, primed;
+  uint16_t returned;
+  float paint, shape, slant, charge, dip, burst, fast, slow, rest;
+};
+static_assert(sizeof(Score60)<=420,"C.K pattern memory");
+// Signatures are level-normalised before comparison. Compare each slice
+// at its own position so different orders of the same notes can differ.
+static unsigned distance60(const Slice60 *x,const Slice60 *y) {
+  unsigned total=0,coarse=0;
+  int profile[8]={};
+  for(unsigned k=0;k<4;k++) {
+    for(int j=0;j<8;j++) {
+      int d=int(x[k].band[j])-int(y[k].band[j]);
+      profile[j]+=d;
+      total+=unsigned(d<0?-d:d);
+    }
+    const int d=int(x[k].crest)-int(y[k].crest);
+    total+=unsigned(d<0?-d:d)/2u;
+    if(x[k].drums!=y[k].drums) total+=16u;
+  }
+  // Small shifts in a performance should not erase a match. Blend in
+  // a lower-resolution version of the same fingerprint.
+  for(int d:profile)coarse+=unsigned(d<0?-d:d);
+  return (3u*total+2u*coarse)/5u;
+}
+// Scene IDs are spectral families. Motion profile is stored with the
+// learned passage, then mixed back into current live movement.
+static void capture60(Score60& p,const Env& s,unsigned slot) {
+  Motif60& m=p.library[slot];
+  memcpy(m.note,p.recent,sizeof(m.note));
+  const Expression& e=s.music;
+  unsigned bass=0,air=0,vocal=0,keys=0;
+  for(const Slice60& z:p.recent) {
+    bass+=z.band[0]+z.band[1];keys+=z.band[2]+z.band[3];
+    vocal+=z.band[4]+z.band[5];air+=z.band[6]+z.band[7];
+  }
+  m.style=uint8_t(air*3u>keys+vocal+bass ? 2 : vocal>keys && 3u*vocal>2u*bass ? 3 :
+                  8u*bass>5u*(keys+vocal) ? 1 : keys>vocal && keys*4u>bass*3u ? 4 : 0);
+  const float beam=s.active==modeStage ? bank30(s) : pace30(e.stage);
+  m.beams=uint8_t(255.f*sat(.62f*beam+.27f*e.low+.22f*e.air)+.5f);
+  m.angle=uint8_t(255.f*sat(.50f+.48f*quickSine(s.travel+e.drift))+.5f);
+}
+static void choose60(Score60& p,unsigned slot,bool old) {
+  p.recall=old;
+  if(old && p.returned<65535u) ++p.returned;
+  p.active=uint8_t(slot+1);
+  p.style=p.library[slot].style;
+  if(p.paint<=0.f) {p.primary=dyes60(p.style,false);p.secondary=dyes60(p.style,true);}
+  p.library[slot].use=0;
+  p.since=p.candidate=p.votes=p.different=0;p.changed=false;
+}
+static void phrase60(Score60& p,const Env& s) {
+  if(!p.span) return;
+  unsigned sum=0;
+  for(unsigned j=0;j<8;j++) sum+=p.sums[j];
+  if(sum<p.span*9u) {p.filled=p.votes=p.candidate=p.different=0;return;}
+  for(int j=0;j<3;j++)p.recent[j]=p.recent[j+1];
+  Slice60& z=p.recent[3];
+  for(int j=0;j<8;j++)z.band[j]=uint8_t((p.sums[j]*168u+sum/2u)/sum);
+  z.drums=p.strikes;
+  z.crest=p.high>>2;
+  if(p.filled<4u)++p.filled;
+  if(p.filled<4u || p.charge>.74f || s.music.stage.openMs>275u) return;
+  unsigned best=9999u,which=0,worst=0,now=9999u;
+  for(unsigned j=0;j<p.size;j++) {
+    Motif60& v=p.library[j];
+    if(v.use<255u) ++v.use;
+    unsigned d=distance60(p.recent,v.note);
+    if(p.active==j+1) { now=d;v.use=0; }
+    if(d<best){best=d;which=j;}
+    if(v.use>p.library[worst].use)worst=j;
+  }
+  if(best>344u) {
+    if(p.different<6u)++p.different;
+  } else p.different=0;
+  if(now>348u && p.since>=1200u && p.different>=2u)p.changed=true;
+  const bool same=p.active==which+1u;
+  if(best<=232u && (same || p.since>1100u || !p.active)) {
+    if(same && (!p.changed || p.recall)) {p.changed=false;p.candidate=p.votes=0;return;}
+    if(p.active && !same && now<best+64u) {p.candidate=p.votes=0;return;}
+    if(p.candidate!=which+1u) {p.candidate=uint8_t(which+1);p.votes=0;}
+    ++p.votes;
+    if(best<154u || p.votes>=2u)choose60(p,which,true);
+    return;
+  }
+  p.votes=p.candidate=0;
+  // Overwrite a full bank only for a persistent change, or a genuine
+  // musical transition. This protects older returns in long tracks.
+  const unsigned wait=p.size<3u?1810u:(p.size<6u?3100u:6200u);
+  const bool distinct=p.different>=3u && (p.since>=wait || (!p.active && p.since>980u));
+  if(!p.size || (distinct && (p.changed || !p.active))) {
+    unsigned slot=p.size<6?p.size++:worst;
+    if(slot+1u==p.active)slot=(slot+1u)%6u;
+    capture60(p,s,slot);
+    choose60(p,slot,false);
+  }
+}
+static void update60(Score60& p,const Env& s,const Bands& b,float dt,bool live) {
+  if(b.kind!=2 || (s.last-s.lastAudio)>12000u || (p.primed && s.last-p.lastFrame>12000u)) {
+    if(p.primed) p=Score60{};
+    return;
+  }
+  if(dt<=0.f)return;
+  if(p.primed && s.last-p.lastFrame>300u) {
+    // Drop an incomplete fingerprint after missed frames. A new audible
+    // window must identify the scene again. Never replay a stale drop.
+    p.filled=p.high=p.span=p.strikes=p.votes=p.candidate=p.different=0;
+    p.active=p.style=p.pendingMs=0; p.recall=p.changed=false;
+    p.paint=p.fast=p.slow=p.dip=p.charge=p.rest=p.burst=0.f;
+    memset(p.sums,0,sizeof(p.sums));
+  }
+  p.primed=true;
+  p.lastFrame=s.last;
+  const unsigned ms=unsigned(dt*1000.f+.5f);
+  const bool event=live && mark30(s);
+  const bool downbeat=event && !s.repeatHit;
+  const Direction30& a=s.music.stage;
+  const Expression& e=s.music;
+  const float peak=live?sat(.41f*highOf(b.sub,b.low)+.26f*b.bodyLow+
+                        .49f*highOf(b.body,b.vocal)+.25f*highOf(b.air,b.crack)):0.f;
+  p.fast=track(p.fast,peak,dt,17.f,11.f);
+  p.slow=track(p.slow,peak,dt,2.1f,1.18f);
+  const float rise=climb30(s);
+  const float swell=smooth((p.fast-p.slow-.04f)*4.3f);
+  const float lift=rise+.25f*swell+.17f*e.air+.11f*e.note;
+  const bool breakdown=!a.rhythm && a.spaceMs>640u && s.hasMusic;
+  const float tension=live ? sat(lift+(breakdown?.38f*e.swell:0.f)):0.f;
+  p.charge=track(p.charge,tension,dt,3.8f,1.47f);
+  // A measured cut after a busy passage draws in the lamps. A new
+  // strike is still mandatory. A timeout can only release the cue.
+  const float loss=smooth((p.slow-p.fast-.065f)*5.5f);
+  const bool cut=(rise>.18f || breakdown || p.charge>.43f || (a.rhythm && a.spaceMs>490u)) &&
+                  p.slow>.23f && loss>.53f && !event && (s.strokeAge>218u);
+  if(cut && !a.openMs) p.pendingMs=780;
+  else p.pendingMs=p.pendingMs>ms?uint16_t(p.pendingMs-ms):0;
+  if(event) p.pendingMs=0;
+  if(p.pendingMs || a.risingMs) p.rest=highOf(p.rest,highOf(p.charge,loss));
+  else p.rest=track(p.rest,0.f,dt,2.f,1.6f);
+  const float dim=(!a.openMs && p.pendingMs)?sat(.22f+.47f*p.rest):.19f*rise;
+  p.dip=event?0.f:track(p.dip,dim,dt,9.7f,4.2f);
+  if(downbeat && cueNow30(s)) {
+    p.burst=1.f; p.dip=p.charge=p.rest=0.f;
+  } else p.burst=track(p.burst,0.f,dt,4.f,2.91f);
+  if(!s.awake){p.burst=p.charge=p.dip=p.rest=p.slow=p.fast=0.f; p.pendingMs=0;}
+  if(p.active) {
+    const Motif60& m=p.library[p.active-1];
+    const float r=sat(dt*5.2f);
+    p.primary=mixInk(p.primary,dyes60(p.style,false),r);
+    p.secondary=mixInk(p.secondary,dyes60(p.style,true),r);
+    p.shape+=(m.beams*(1.f/255.f)-p.shape)*r;
+    p.slant+=(m.angle*(1.f/255.f)-p.slant)*r;
+    p.paint=track(p.paint,1.f,dt,5.4f,5.4f);
+  }
+  if(!live || s.fullAge || peak<.039f) {
+    if(p.hole<15000u)p.hole+=ms;
+    if(p.hole>=440u) {
+      p.span=p.strikes=p.high=p.filled=0;
+      p.candidate=p.votes=p.different=0;
+      memset(p.sums,0,sizeof(p.sums));
+      if(p.hole>=1150u) {
+        p.active=p.style=0; p.paint=0.f;p.recall=false;p.changed=false;
+      }
+    }
+    return;
+  }
+  p.hole=0;
+  if(p.since<12000u)p.since+=ms;
+  // Capped 16-bit sum. Partial hop is split at the exact boundary so
+  // frame-rate jitter cannot accumulate from one window to the next.
+  unsigned left=ms;
+  while(left) {
+    unsigned take=left<224u-p.span?left:224u-p.span;
+    for(unsigned j=0;j<8;j++)
+      p.sums[j]+=uint16_t(((unsigned(b.bins[2*j])+b.bins[2*j+1]+1u)/2u)*take);
+    p.high=uint8_t(highOf(p.high,peak*255.f));
+    if(event && left==ms && p.strikes<2u)++p.strikes;
+    p.span+=take;left-=take;
+    if(p.span==224u) {
+      phrase60(p,s);
+      memset(p.sums,0,sizeof(p.sums));
+      p.span=0; p.strikes=p.high=0;
+    }
+  }
+}
+// Inverse accent is local to the two requested lighting modes. Ignore
+// inherited hidden checkboxes elsewhere. The drop has priority.
+struct Inverse60 {
+  float dark, wave, gain;
+  inline float apply(float x) const {
+    return 1.f-dark+gain*ridge(x-wave,.39f);
+  }
+};
+static inline Inverse60 negative60(const Env& s) {
+  if(!SEGMENT.check1 || !s.awake || s.music.stage.openMs || s.inputKind!=2 ||
+     !s.pulse[0].level || s.strokeAge>=315u || s.energy<.13f)return {};
+  const float t=float(s.strokeAge), force=s.pulse[0].level;
+  const float k=sat((s.energy-.13f)*2.34f)*force;
+  return {k*.839f*(1.f-smooth((t-31.f)/135.f)),
+          (t-51.f)*(1.f/187.f),
+          k*.38f*smooth((t-35.f)/68.f)*(1.f-smooth((t-187.f)/122.f))};
+}
+
+static void __attribute__((noinline)) lightRig30(const Env& s,const Score60 *memory) {
   const Expression& e=s.music;
   const Direction30& a=e.stage;
   const int w=SEG_W,h=SEG_H;
   if(w<1 || h<1) return;
   const float dx=30.f/w, dy=30.f/h;
   const float open=opening30(a), rise=a.openMs?0.f:climb30(s);
-  const float bank=bank30(s), run=pace30(a);
+  const Inverse60 invBeat=negative60(s);
+  const float tension=memory?memory->charge:rise;
+  const float dip=memory?memory->dip:0.f;
+  const float surge=memory?memory->burst:open;
+  const float paint=memory?memory->paint:0.f;
+  const float match=memory && memory->recall?paint:0.f;
+  const float memoryBank=memory?memory->shape:0.f;
+  const float angleBias=memory?(memory->slant-.50f)*paint:0.f;
+  const Ink main60=memory && memory->active?memory->primary:dyes60(0,false);
+  const Ink minor60=memory && memory->active?memory->secondary:dyes60(0,true);
+  const float bank=bank30(s)*(1.f-.55f*match)+.55f*match*memoryBank;
+  const float run=pace30(a);
   const float strong=smooth((run-.30f)*1.80f);
   const float vocal=sat(.64f*e.voice+.42f*(a.focus*(1.f/63.f)));
   const float second=rollPulse(s,173.f);
@@ -5576,18 +5818,18 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
   const float blue=sat(.66f*balance+.33f*e.warm);
   const Ink indigo={.16f,.037f,1.f},sea={.006f,.77f,1.f},pink={1.f,.055f,.32f};
   const Ink gold={1.f,.46f,.051f}, mint={.033f,1.f,.28f}, ember={1.f,.045f,.009f};
-  const Ink arch=mixInk(indigo,sea,blue);
+  const Ink arch=mixInk(mixInk(indigo,sea,blue),main60,paint*.68f);
   const Ink dusk=mixInk({.51f,.024f,1.f},indigo,balance);
-  const Ink sun=mixInk(pink,gold,sat(.13f+.50f*e.warm+.29f*e.note));
-  const Ink laser=a.ember?ember:mint;
+  const Ink sun=mixInk(mixInk(pink,gold,sat(.13f+.50f*e.warm+.29f*e.note)),minor60,paint*.74f);
+  const Ink laser=mixInk(a.ember?ember:mint,main60,paint*.80f);
   const Ink tip=a.ember?Ink{1.f,.45f,.063f}:Ink{.53f,1.f,.095f};
-  const Ink fan=a.fullFan?Ink{1.f,.24f,.024f}:Ink{.004f,.71f,1.f};
+  const Ink fan=mixInk(a.fullFan?Ink{1.f,.24f,.024f}:Ink{.004f,.71f,1.f},main60,.48f*paint);
   const Ink spark=a.fullFan?Ink{1.f,.79f,.24f}:Ink{.25f,1.f,.89f};
   const Ink pulse=mixInk(mixInk(mixInk(sun,laser,bank),sea,rise),fan,open);
   const Ink back=mixInk(mixInk(mixInk(arch,tip,bank),indigo,rise),spark,open);
   // Preserve the deliberately low brightness of the quiet-input path.
   const float trim=(.395f+.605f*smooth((s.energy-.065f)*2.65f))*(1.f-.19f*solo);
-  const float level=trim*s.visible*(.56f+.21f*e.swell+.13f*s.energy+
+  const float level=(1.f-.73f*dip)*(1.f+.29f*surge)*trim*s.visible*(.56f+.21f*e.swell+.13f*s.energy+
                      (SEGMENT.check3?.29f:.095f)*open+.076f*bank+.12f*s.flash);
   // This rig already uses final RGB primaries. Avoid a second colour
   // matrix and share quantisation for every truly mirrored pixel.
@@ -5628,7 +5870,8 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
   const float pitch=quickCosine(s.voxPhase);
   // Three beam origins. A snare moves the side bank, hats glint on the
   // truss and a kick widens the angle at the central scanner.
-  const float openness=.22f+.16f*sweep+.31f*punch+.17f*e.body;
+  const float openness=.22f+.16f*sweep+.31f*punch+.17f*e.body+.24f*angleBias;
+  const float weave=tension*(1.f-open)*(.45f+.55f*e.air);
   const float lean=.33f+.28f*tilt+.17f*clap;
   const float slant=.06f+.32f*drift-.32f*clap;
   const float flare=sat(.12f+.55f*s.flash+.24f*hat+.37f*open);
@@ -5675,6 +5918,9 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
     const float head=ridge(y-20.96f,1.63f)*flare;
 
     const float down=9.54f-(y-2.f)*(.17f+.14f*sweep+.12f*punch);
+    const float folds=2.3f+height*(.26f+.17f*sweep+.10f*angleBias);
+    const float focus=weave*ridge(y-11.f,11.9f);
+    const float fanLight=(.08f+.34f*surge)*surge*ridge(y-17.f,21.f);
     const float aperture=1.2f+.054f*y;
     const float spotWidth=soft>.003f?1.f/aperture:1.f;
     const float lineA=1.1f+dropAngle*height;
@@ -5777,6 +6023,15 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
           c=c+back*(power[k]*waveIce*ridge(d+.15f,1.33f));
         }
       }
+      if(focus>.01f) {
+        const float comb=beam30(x,folds,.88f)+.67f*beam30(x,1.72f*folds,.82f);
+        c=c+main60*(focus*(.78f*comb+.17f*ridge(x-folds,3.f)));
+      }
+      if(surge>.006f)c=c+fan*(fanLight*(1.12f-.045f*x));
+      if(invBeat.dark>0.f || invBeat.gain>0.f) {
+        const float g=invBeat.apply(.039f*x+.025f*fabsf(y-20.f));
+        c=c*g;bias=bias*g;
+      }
       const bool mid=i==w-1-i;
       const bool dual=!floor && !mid && (bias.r!=0.f || bias.g!=0.f || bias.b!=0.f);
       uint32_t l=emitRGB(dual?c+bias*(-1.f):c);
@@ -5788,14 +6043,25 @@ static void __attribute__((noinline)) lightRig30(const Env& s) {
   }
 }
 static void stage30() {
-  if(!SEGENV.allocateData(sizeof(Env)) || !SEGENV.data) FX_FALLBACK_STATIC;
-  Env& s=*reinterpret_cast<Env*>(SEGENV.data);
   const bool first=SEGENV.call==0;
+  bool memory=false;
+  if(first) {
+    memory=SEGENV.allocateData(sizeof(Env)+sizeof(Score60));
+    if(!memory && !SEGENV.allocateData(sizeof(Env))) FX_FALLBACK_STATIC;
+  }
+  if(!SEGENV.data) FX_FALLBACK_STATIC;
+  Env& s=*reinterpret_cast<Env*>(SEGENV.data);
   const uint32_t now=strip.now;
-  if(first) reset(s,modeStage,now);
-  advance(s,listen(),modeStage,now,first);
+  if(first) {reset(s,modeStage,now);s.hasCanvas=memory;}
+  Score60 *p=s.hasCanvas ? reinterpret_cast<Score60*>(SEGENV.data+sizeof(Env)):nullptr;
+  if(first && p)memset(p,0,sizeof(Score60));
+  const uint32_t gap=now-s.last;
+  const Bands b=listen();
+  const bool fresh=first || (gap>0 && gap<=300u && s.inputKind==b.kind);
+  advance(s,b,modeStage,now,first);
+  if(p)update60(*p,s,b,fminf(.10f,gap*.001f),fresh && b.kind && s.awake && s.lastAudio==now);
   if(s.visible<=0.f) {SEGMENT.fill(BLACK); return;}
-  lightRig30(s);
+  lightRig30(s,p);
 }
 
 // 5.7 | C.K Cząsteczki. A musical ball-and-stick sculpture. The colours
@@ -6299,6 +6565,7 @@ static void room58(Room58& a,const Env& s,const Bands& b,float dt,bool live) {
   if(w<=0 || h<=0) return;
   const Expression& e=s.music;
   const float floorMix=SEGMENT.speed*(1.f/255.f);
+  const Inverse60 invBeat=negative60(s);
   const float vox=s.phrase*(1.f/255.f);
   const float build=climb30(s);
   const float open=opening30(e.stage);
@@ -6384,9 +6651,229 @@ static void room58(Room58& a,const Env& s,const Bands& b,float dt,bool live) {
       const float local=power*depth+.14f*quiet*swell+.16f*quiet*crest+
                         quiet*(bed+.10f+(.14f*punch))*(beamPower*satin+(.31f+glint)*line+.24f*under+(.15f+.18f*e.note)*veil+side);
       const Ink color=mixInk(mixInk(back,shore,curve),accent,halo);
-      SEGMENT.setPixelColorXY(i,j,light.pixel(color*lowOf(1.34f,local)));
+      const float gain=(invBeat.dark>0.f || invBeat.gain>0.f) ? invBeat.apply(.66f*d):1.f;
+      SEGMENT.setPixelColorXY(i,j,light.pixel(color*(gain*lowOf(1.34f,local))));
     }
   }
+}
+
+// 6.0 | Live soundcheck. The display is intentionally independent of
+// the show dimmer, so a below-threshold signal can actually be seen.
+struct Meter60 {
+  Page30 screen;
+  float bar[16],level,limit,volume;
+  uint16_t left,right,past;
+  uint8_t status;
+};
+static void glyph60(Page30& p,int x,uint8_t n,Tint30 c) {
+  // 3 x 5 numerals followed by dash, B, P, M.
+  static constexpr uint8_t rows[][5]={
+   {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},
+   {7,4,7,1,7},{7,4,7,5,7},{7,1,1,1,1},{7,5,7,5,7},{7,5,7,1,7},
+   {0,0,7,0,0},{6,5,6,5,6},{6,5,6,4,4},{5,7,7,5,5}};
+  for(int j=0;j<5;j++)for(int i=0;i<3;i++)
+    if(rows[n][j]&(4>>i))add30(p,x+i,j,c);
+}
+static void meter60(Meter60& m,const Env& s,const Bands& b,float dt,bool live) {
+  Page30& p=m.screen;
+  memset(&p,0,sizeof(p));
+  const uint16_t ms=uint16_t(dt*1000.f+.5f);
+  if(!b.kind) { // Crossed-out input: audio usermod or data missing.
+    for(int j=0;j<12;j++) {
+      add30(p,9+j,9+j,{132,25,11});
+      add30(p,20-j,9+j,{132,25,11});
+    }
+    m.left=m.right=m.past=m.status=0;
+    for(float& v:m.bar)v=0.f;
+    m.level=m.volume=m.limit=0.f;
+    present30(p,256);
+    return;
+  }
+  m.left=m.left>ms?m.left-ms:0;
+  m.right=m.right>ms?m.right-ms:0;
+  if(live && mark30(s)) {
+    if(s.repeatHit)m.right=192;
+    else {m.left=237; m.right=0;}
+  }
+  const bool timed=s.seen && s.samples>=2 && s.confidence>=.28f && s.last-s.lastHit<1900u;
+  const unsigned bpm=timed?unsigned(limit30(int(tempoBPM(s)+.5f),0,999)):0u;
+  const Tint30 type={62,124,159}, number=timed?Tint30{183,244,227}:Tint30{57,72,100};
+  glyph60(p,1,11,type);glyph60(p,5,12,type);glyph60(p,9,13,type);
+  if(bpm>=100 || !timed)glyph60(p,17,timed?bpm/100u:10u,number);
+  glyph60(p,21,timed?(bpm/10u)%10u:10u,number);
+  glyph60(p,25,timed?bpm%10u:10u,number);
+  // Left: main beat. Right: an independently resolved fast second hit.
+  for(int j=7;j<10;j++)for(int i=0;i<13;i++) {
+    const int f=(j==8?1:0);
+    add30(p,i,j,{255,141,16},m.left?104+int(m.left)*5/9+f*26:21);
+    add30(p,i+17,j,{255,27,135},m.right?118+int(m.right)*3/5+f*30:21);
+  }
+  // Readout on the right uses the same weighted level and live
+  // open/close threshold as advance(). The scale gives more height to
+  // the first few units, including the 5.9 quiet path under the line.
+  m.limit=m.past && m.past<holdMs+fadeMs+1u ?
+    fmaxf(.049f,.019f+s.noise*1.10f) : fmaxf(.075f,.036f+s.noise*1.50f);
+  m.past=uint16_t(s.fullAge+1u);
+  m.level=level60(b);
+  m.volume=b.volume*(1.f/255.f);
+  m.status=live?(s.fullAge==0?3:2):(s.awake?1:0);
+  const Tint30 ready=m.status==3?Tint30{17,233,134}:m.status==2?Tint30{146,72,253}:
+                     m.status==1?Tint30{116,72,28}:Tint30{54,14,9};
+  for(int x=0;x<30;x++)add30(p,x,11,ready);
+  for(unsigned j=0;j<16;j++) {
+    float q=b.bins[j]*(1.f/255.f);
+    m.bar[j]=highOf(q,m.bar[j]*(1.f-sat(9.f*dt)));
+    const Tint30 tint=j<3?Tint30{255,63,18}:j<5?Tint30{255,152,23}:
+        j<8?Tint30{255,38,151}:j<10?Tint30{143,70,255}:
+        j<13?Tint30{13,121,255}:Tint30{13,235,201};
+    const int count=limit30(int(16.f*sqrtf(m.bar[j])+.52f),0,16);
+    for(int i=0;i<count;i++)
+      add30(p,int(j)+1,29-i,tint,i+1==count?255:116+i*5+int(j&1u)*22);
+    if(!count)add30(p,int(j)+1,29,tint,18);
+  }
+  const int gate=limit30(int(16.f*sqrtf(m.limit)+.5f),1,16);
+  const int sig=limit30(int(16.f*sqrtf(m.level)+.5f),0,16);
+  const int vol=limit30(int(16.f*sqrtf(m.volume)+.5f),0,16);
+  for(int j=0;j<16;j++) {
+    for(int i=20;i<24;i++)add30(p,i,29-j,j<sig?Tint30{11,162,242}:Tint30{3,10,19});
+    for(int i=26;i<30;i++)add30(p,i,29-j,j<vol?Tint30{64,212,87}:Tint30{4,13,9});
+  }
+  for(int x=19;x<=24;x++)p.px[(30-gate)*30+x]={254,115,8};
+  present30(p,256);
+}
+
+// 6.0 | C.K Wielki Wybuch. The stellar disc contracts with a build.
+// Only a confirmed musical entrance can send matter across the panel.
+struct Grain60 {
+  float vx,vy,age,speed;
+  uint8_t tint;
+};
+struct Nova60 {
+  Score60 score;
+  Page30 sky;
+  Grain60 dust[20];
+  float expansion;
+  uint16_t sequence;
+  uint8_t next;
+  bool flying;
+};
+static void eject60(Nova60& a,unsigned n,unsigned tint,float power) {
+  for(unsigned j=0;j<n;j++) {
+    Grain60& z=a.dust[a.next];
+    a.next=uint8_t((a.next+1u)%20u);
+    a.sequence=uint16_t(40503u*a.sequence+173u);
+    const float phi=a.sequence*(tau/65536.f);
+    z.vx=quickCosine(phi); z.vy=quickSine(phi);
+    z.age=.001f;
+    z.speed=12.f+9.f*power+(a.sequence&31u)*.42f;
+    z.tint=uint8_t(tint);
+  }
+}
+static void nova60(Nova60& a,const Env& s,const Bands& b,float dt,bool live) {
+  Score60& p=a.score;
+  update60(p,s,b,dt,live);
+  if(s.visible<=0.f || !b.kind || (!live && s.lastAudio==s.last)) {
+    a.flying=false; a.expansion=0.f;
+    for(Grain60& z:a.dust)z.age=0.f;
+    if(s.visible<=0.f){SEGMENT.fill(BLACK);return;}
+  }
+  const Expression& e=s.music;
+  const bool active=live && b.kind==2 && !s.fullAge;
+  const bool strike=active && cueNow30(s) && mark30(s);
+  if(strike) {
+    a.flying=true; a.expansion=0.f;
+    eject60(a,16,2,1.f);
+  } else if(a.flying) {
+    a.expansion+=dt;
+    if(a.expansion>1.18f)a.flying=false;
+  }
+  if(active && !strike) {
+    if(!s.sparkAge && s.spark>.04f)eject60(a,2u+unsigned(3.f*s.spark),0,s.spark);
+    if(!s.snapAge && s.snap>.05f)eject60(a,3,1,s.snap);
+  }
+  const float age=a.flying?a.expansion:1.2f;
+  const float open=opening30(e.stage);
+  const float launch=1.f-smooth((age-.12f)*2.15f);
+  const float blastR=1.5f+age*46.f;
+  const float after=smooth((age-.22f)*4.3f)*(1.f-smooth((age-.69f)*2.05f));
+  const float gather=16.f*(1.f-smooth((age-.35f)/.77f));
+  const float squeeze=sat(1.05f*p.charge+.43f*climb30(s)+.35f*p.dip);
+  const float quiet=.17f+.83f*smooth(s.energy*2.7f);
+  const float vowel=s.phrase*(1.f/255.f);
+  const float voice=sat(.47f*e.note+.55f*e.voice+.62f*vowel);
+  const float pool=sat(.63f*e.low+.37f*e.body);
+  const float accent=highOf(rollPulse(s,167.f),.76f*s.hit);
+  const float beat=accent*(1.f-.70f*squeeze);
+  const float disc=(1.68f+2.42f*pool+1.65f*beat)*(1.f-.58f*squeeze)*(1.f-.62f*after);
+  const float reach=disc+2.7f+1.5f*pool;
+  const float corona=1.44f+disc*.80f;
+  const float rayR=5.f+6.6f*beat+2.4f*pool-3.1f*squeeze;
+  const float arms=(.12f+.74f*voice+.16f*e.body)*(1.f-.66f*squeeze);
+  const float outer=12.f+3.1f*voice+2.7f*pool-5.8f*squeeze;
+  const float rim=6.9f+3.3f*voice+1.2f*e.note-4.1f*squeeze;
+  const float twist=2.f*e.drift+s.travel+1.8f*p.slant*p.paint;
+  const float curl=.38f+.21f*p.paint*p.shape+.22f*squeeze;
+  const float ax=quickCosine(e.drift), ay=quickSine(e.drift);
+  const float tilt=sat(.45f*voice+.43f*e.warm+.12f*s.spark);
+  const Ink cloud=mixInk({.061f,.12f,1.f},{.45f,.008f,.72f},tilt);
+  const Ink violet=mixInk(cloud,p.primary,p.paint*.42f);
+  const Ink blue=mixInk({.005f,.73f,1.f},p.secondary,.39f*p.paint);
+  const Ink rose=mixInk({1.f,.04f,.22f},{.16f,.034f,1.f},s.repeatHit?.89f:.12f);
+  const Ink flame={1.f,.26f+.18f*pool,.033f};
+  const Ink star={1.f,.84f,.54f+.28f*squeeze};
+  const Ink gold={1.f,.49f,.11f};
+  const Ink shock=mixInk({1.f,.047f,.20f},blue,s.repeatHit?.90f:.06f);
+  const float r0=s.pulse[0].radius-1.42f, r1=s.pulse[1].radius-1.42f;
+  const float gain0=s.pulse[0].level*(1.f-smooth((r0-6.f)/12.f))*(1.f-.73f*squeeze);
+  const float gain1=s.pulse[1].level*(1.f-smooth((r1-6.f)/12.f))*(1.f-.73f*squeeze);
+  const float flux=(.40f+.60f*quiet)*(1.f-.73f*p.dip);
+  // Opposite pixels share the same star, leaving the sparks asymmetric.
+  for(int j=0;j<15;j++)for(int i=0;i<30;i++) {
+    const float x=i-14.5f,y=j-14.5f,r=gridRadius[gridIndex(i,j)];
+    const float spin=twist+curl*r;
+    const float sign=((x*x-y*y)*quickCosine(spin)+2.f*x*y*quickSine(spin))/(r*r);
+    const float arm=sat(.5f+.5f*sign);
+    const float vein=arm*arm*arm;
+    const float matter=ridge(r-rim,7.6f);
+    const float edge=ridge(r-rim,4.0f);
+    const float stream=arms*(.68f*vein*vein*edge+.53f*vein*matter);
+    const float dust=arms*(.52f*ridge(sign+.52f,.39f)+.12f)*matter;
+    const float d=lowOf(fabsf(ax*x+ay*y),fabsf(ay*x-ax*y));
+    const float ray=ridge(d,1.05f)*ridge(r,rayR)*(.41f+.86f*beat+.46f*squeeze);
+    const float center=ridge(r,disc);
+    const float halo=ridge(r,reach);
+    const float burn=ridge(r-corona,1.27f);
+    Ink c=violet*(.11f*quiet*ridge(r,outer)+stream)+blue*(dust*.52f);
+    c=c+rose*(.41f*halo+burn*(.18f+.36f*pool))+flame*(.62f*halo+.43f*ray);
+    c=c+star*(center*1.65f+ray*.68f);
+    c=c+shock*(gain0*(.92f*ridge(r-r0,1.53f)+.18f*ridge(r-r0,3.8f)));
+    c=c+blue*(gain1*.62f*ridge(r-r1,1.3f));
+    c=c*flux;
+    if(a.flying) {
+      const float front=launch*ridge(r-blastR,3.1f);
+      const float trail=launch*ridge(r-blastR+2.6f,8.2f);
+      const float haloBack=after*ridge(r-gather,2.1f);
+      c=c+gold*(1.12f*front+.40f*trail)+star*(.84f*front);
+      c=c+rose*(.19f*launch+.41f*trail)+blue*(.34f*open+.53f*haloBack);
+      c=c+violet*(.36f*after*vein+.29f*open*(.32f+vein));
+    }
+    const Tint30 pix=rgb30(int(c.r*255.f+.5f),int(c.g*255.f+.5f),int(c.b*255.f+.5f));
+    a.sky.px[j*30+i]=a.sky.px[899-j*30-i]=pix;
+  }
+  for(Grain60& z:a.dust)if(z.age>0.f) {
+    const bool debris=z.tint==2;
+    const float t=z.age*(debris?.90f:1.64f);
+    if(t>=1.f){z.age=0.f;continue;}
+    const float path=debris?z.speed*1.83f*t*(1.f-t):3.1f+z.speed*z.age;
+    const float x=14.5f+z.vx*path, y=14.5f+z.vy*path;
+    const Tint30 color=debris?Tint30{255,185,67}:z.tint?Tint30{253,53,149}:Tint30{96,236,255};
+    const int light=int((1.f-t*t)*255.f*(debris?1.f:flux));
+    const int ix=int(x+.5f),iy=int(y+.5f);
+    glow30(a.sky,ix,iy,color,light);
+    add30(a.sky,int(x+.5f-z.vx),int(y+.5f-z.vy),color,light/2);
+    z.age+=dt;
+  }
+  present30(a.sky,unsigned(256.f*sat(s.visible)+.5f));
 }
 
 static void render(uint8_t startMode) {
@@ -6395,6 +6882,8 @@ static void render(uint8_t startMode) {
   if(startMode==modeAtoms) { studioFrame<Molecule57>(startMode,atoms57); return; }
   if(startMode==modeSand) { studioFrame<Plate57>(startMode,sand57); return; }
   if(startMode==modeRoom) { studioFrame<Room58>(startMode,room58); return; }
+  if(startMode==modeMeter) { studioFrame<Meter60>(startMode,meter60); return; }
+  if(startMode==modeNova) { studioFrame<Nova60>(startMode,nova60); return; }
   if(startMode==modeStage) { stage30(); return; }
   if(startMode==modeEclipse) { eclipse30(); return; }
   if(startMode>=modePaint) { studioRender(startMode); return; }
@@ -6537,7 +7026,7 @@ static void mode_i30_eclipse() { Infinity30::render(Infinity30::modeEclipse); }
 static const char i30_eclipse_name[] PROGMEM = "C.K Zaćmienie@,Czułość stopy,,,,Orbita,Zmiana kierunku,Błysk;;;2f;ix=170,o1=1,o2=1,o3=1";
 
 static void mode_i30_stage() { Infinity30::render(Infinity30::modeStage); }
-static const char i30_stage_name[] PROGMEM = "C.K Realizator@,Czułość stopy,,,Strobo od 60%,,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1";
+static const char i30_stage_name[] PROGMEM = "C.K Realizator@,Czułość stopy,,,Strobo od 60%,Odwrócony beat,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1";
 
 static void mode_i30_atoms() { Infinity30::render(Infinity30::modeAtoms); }
 static const char i30_atoms_name[] PROGMEM = "C.K Cząsteczki@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
@@ -6545,7 +7034,12 @@ static void mode_i30_sand() { Infinity30::render(Infinity30::modeSand); }
 static const char i30_sand_name[] PROGMEM = "C.K Piasek Chladniego@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
 
 static void mode_i30_room() { Infinity30::render(Infinity30::modeRoom); }
-static const char i30_room_name[] PROGMEM = "C.K Fala światła@Światło tła,Czułość stopy;;;2f;sx=96,ix=170,o1=0,o2=0,o3=0";
+static const char i30_room_name[] PROGMEM = "C.K Fala światła@Światło tła,Czułość stopy,,,,Odwrócony beat;;;2f;sx=96,ix=170,o1=0,o2=0,o3=0";
+
+static void mode_i30_meter() { Infinity30::render(Infinity30::modeMeter); }
+static const char i30_meter_name[] PROGMEM = "C.K Próba dźwięku@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
+static void mode_i30_nova() { Infinity30::render(Infinity30::modeNova); }
+static const char i30_nova_name[] PROGMEM = "C.K Wielki Wybuch@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
 
 /////////////////////
 //  UserMod Class  //
@@ -6588,6 +7082,8 @@ class UserFxUsermod : public Usermod {
     strip.addEffect(255, &mode_i30_atoms, i30_atoms_name);
     strip.addEffect(255, &mode_i30_sand, i30_sand_name);
     strip.addEffect(255, &mode_i30_room, i30_room_name);
+    strip.addEffect(255, &mode_i30_meter, i30_meter_name);
+    strip.addEffect(255, &mode_i30_nova, i30_nova_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
