@@ -1615,13 +1615,13 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 5.7 PL. All seventeen effects share one music engine.
+// Infinity30 | 5.9 PL. All eighteen effects share one music engine.
 // No periodic scene, direction, shape or flash changes.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
 constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeDisco=10;
 constexpr uint8_t modePaint=11, modeLife=12, modeEclipse=13, modeStage=14;
-constexpr uint8_t modeAtoms=15, modeSand=16, modeCount=17, mixCount=11;
+constexpr uint8_t modeAtoms=15, modeSand=16, modeRoom=17, modeCount=18, mixCount=11;
 constexpr float tau = 6.28318530718f;
 struct Wave {
   float radius, velocity, level;
@@ -1660,7 +1660,10 @@ struct Env {
   float hit, chord, spark, snap, flash, fade, phase, speed, travel, tint, hue;
   float weight, lead, sheen, visible, returnGlow, voxPhase;
   // Three redundant previous readings now come directly from binHistory.
-  float noise, micBed, glowLevel;
+  float noise, glowLevel;
+  // 5.9: independent quiet meter, still 320 bytes in total.
+  uint8_t micQ3, spread;
+  uint8_t toneMask, volumeHold;
   uint16_t fullAge;
   uint8_t softProof, phrase;
   float impactMean, zoomPeak, zoom, clapEdge;
@@ -2203,48 +2206,106 @@ static void expression(Env& s,const Bands& b,const Details& rise,float dt,
 
 }
 // Separate opening and closing thresholds keep the LEDs dark between songs.
-// The gap after the last sound is long enough to finish the travelling rings.
-static constexpr uint32_t holdMs=440u, fadeMs=710u;
+// Bright attacks recede first. A dim tail bridges short breaks in the spectrum.
+static constexpr uint32_t holdMs=120u, fadeMs=1030u;
 static inline bool hasStrobe(uint8_t fx) {
   return fx==4 || fx==modeHypno || fx==modeStorm || fx==modeDisco || fx==modeStage;
 }
-// 5.3. A separate path for the light from soft passages. A focused
-// spectral peak can survive even if the group average disappears. A
-// changing volume envelope can also survive an empty spectrum. Neither
-// path is allowed to create an onset, advance tempo or operate a flash.
+// 5.9. Only the light gets the short, sensitive path. The full-band gate,
+// raw onset history, kick detector and strobe keep their original thresholds.
+// This meter examines the input before weak bands are removed.
 static float hushLevel(Env& s,const Bands& b,float dt,uint32_t gap,bool stable,bool full) {
-  if(!stable || !b.kind) { s.softProof=0; s.softOpen=false; s.micBed=0.f; }
-  if(!b.kind || !stable) return 0.f;
   const float level=b.volume;
-  const float excess=level-s.micBed;
-  // A persistent microphone offset should not keep the display awake.
-  s.micBed=track(s.micBed,level,dt,.56f,7.6f);
-  if(full) { s.softProof=180; s.softOpen=true; return 0.f; }
-  unsigned high=0,sum=0;
+  const float prior=s.micQ3*(1.f/8.f);
+  s.micQ3=uint8_t(fminf(255.f,level*8.f+.5f));
+  if(!stable || !b.kind) {
+    s.softProof=s.spread=s.toneMask=s.volumeHold=0; s.softOpen=false;
+    return 0.f;
+  }
+  if(full) {
+    s.softProof=180; s.softOpen=true; s.spread=s.toneMask=s.volumeHold=0;
+    return 0.f;
+  }
+  const unsigned ms=gap<55u?gap:55u;
+  unsigned top=0,sum=0,notes=0,treble=0;
   if(b.kind==2) for(unsigned n=0;n<16;n++) {
     const unsigned v=b.bins[n]; sum+=v;
-    if(v>high) high=v;
+    if(v>top) top=v;
+    if(n>=12u) treble+=v;
+    if(n && n<=12 && v>notes) notes=v;
   }
-  // Treat an isolated, weak DC/sub channel as microphone rumble.
-  const bool bassOnly=b.kind==2 && sum==unsigned(b.bins[0]);
-  const bool focussed=!bassOnly && high>=(s.softOpen?3u:5u) &&
-                      16u*high>=3u*sum;
-  const bool broad=!bassOnly && high>=14u && 16u*high>=2u*sum;
-  const bool flat=high && sum>5u*high;
-  const float open=flat ? 4.2f : 3.0f;
-  const bool volume=level>=(s.softOpen?open*.76f:open) &&
-                    excess>=fmaxf(s.softOpen?.64f:1.10f,.12f*s.micBed);
-  const bool evidence=focussed || broad || volume;
-  const unsigned ms=gap<55u?gap:55u;
-  // Integrate in milliseconds, including short holes between FFT updates.
-  // Starting from black needs several frames. An isolated tick stays dark.
-  if(evidence) s.softProof=uint8_t(s.softProof+ms>220u?220u:s.softProof+ms);
-  else s.softProof=uint8_t(s.softProof>ms?s.softProof-ms:0u);
-  if(s.softProof>=112u) s.softOpen=true;
+  // Measure spectral concentration over approximately 180 ms. Random
+  // microphone bins occasionally form a very narrow peak for a frame.
+  // A consistent cluster carries real information even at 2 or 3/255.
+  float spread=s.spread?s.spread*(1.f/12.f):7.60f;
+  if(top) spread=track(spread,float(sum)/top,dt,6.0f,5.7f);
+  else spread=track(spread,7.60f,dt,3.f,3.f);
+  s.spread=uint8_t(12.f*spread+.5f);
+  const bool tonal=top>=2u && sum!=b.bins[0] && sum*3u<=top*20u;
+  const bool shaped=spread<=(s.softOpen?6.58f:6.23f);
+  // Very faint chords can fill the lower part of the spectrum almost
+  // uniformly. Look for an empty treble region and a repeated lower note.
+  const bool chord=notes>=2u && notes==top && !treble && sum<=top*10u;
+  uint8_t mask=0;
+  if(tonal || chord) for(unsigned j=1;j<=12;j++)
+    if(b.bins[j]>=2u && b.bins[j]*3u>=top*2u) mask|=uint8_t(1u<<(j/2));
+  const bool repeated=(mask&s.toneMask)!=0;
+  const uint8_t priorMask=s.toneMask;
+  s.toneMask=mask;
+  const bool distinctPeak=tonal && top>=5u && (sum<=top*3u || (shaped && sum*3u<=top*16u));
+  const bool broad=top>=14u && sum!=b.bins[0] && sum<=top*8u;
+  const bool thread=(tonal && notes>=2u && shaped && (repeated || sum<=top*4u)) ||
+                    (chord && repeated && (s.softOpen || spread<7.15f));
+  // Volume can outlive FFT data. A changing level is useful on its own,
+  // but a DC offset or the fast tail of a loud sound is not a note.
+  const bool empty=sum==0;
+  // With no bands, reuse the 7 mask bits for short-term amplitude
+  // roughness. Full-scale jumps at the noise floor are not a phrase.
+  const float delta=level-prior;
+  const float maximum=fmaxf(prior,level);
+  const bool step=fabsf(delta)>.50f && fabsf(delta)>.28f*maximum;
+  const float old=(priorMask&128u)?float(priorMask&127u):0.f;
+  const float jitter=track(old,step?125.f:0.f,dt,6.7f,4.9f);
+  if(empty) s.toneMask=uint8_t(128u|unsigned(jitter+.5f));
+  const bool measured=prior>=.6f && level>=1.12f && level<32.f &&
+                      delta>fmaxf(.095f,.017f*prior);
+  // A slow downward slope can follow a fader. Do not keep refreshing
+  // the lamp from the fast natural decay of the smoothed volume meter.
+  const bool tail=s.awake && level>=1.1f && delta<-.09f &&
+                  -delta<.98f*dt*maximum && level<22.f;
+  const bool pulse=prior<.4f && level>=2.7f && (priorMask&128u);
+  const bool calm=jitter<(s.softOpen?53.f:(level>8.f?57.f:35.f));
+  if(empty && calm && (measured || pulse || tail)) s.volumeHold=230;
+  else if(!empty || level<.4f || !calm) s.volumeHold=0;
+  else s.volumeHold=uint8_t(gap>=s.volumeHold?0u:s.volumeHold-gap);
+  const bool levelOnly=empty && ((s.volumeHold && level>=(s.softOpen?.65f:1.10f)) ||
+                                (level>=10.f && level<32.f && prior>=4.f && jitter<64.f && delta>.08f));
+  const bool pair=shaped && tonal && notes>=2u && level>=1.f && sum<=top*6u;
+  const bool evidence=distinctPeak || broad || thread || levelOnly || pair;
+  // Charge quicker than discharge. A few absent FFT frames should never
+  // close a quiet passage, or themselves count as new sound.
+  const unsigned down=(empty || !shaped) ? ms : (ms+1u)/2u;
+  if(evidence) s.softProof=uint8_t(s.softProof+ms>240u?240u:s.softProof+ms);
+  else s.softProof=uint8_t(s.softProof>down?s.softProof-down:0u);
+  // Two successive clear notes with volume can open the very first
+  // phrase. For level-only input wait for an envelope, not one tick.
+  const unsigned needed=empty ? (level>=10.f?96u:164u) :
+                 (repeated && top>=14u && level>=1.f ? 62u : 100u);
+  if(s.softProof>=needed) s.softOpen=true;
   if(!s.softProof) s.softOpen=false;
-  if(!evidence || !s.softOpen) return 0.f;
-  const float spectral=(focussed||broad)?float(high):0.f;
-  return fmaxf(spectral,volume?fminf(18.f,level*1.50f):0.f);
+  if(!s.softOpen || !evidence) return 0.f;
+  return fmaxf(float(top),levelOnly?fminf(16.f,level*1.50f):0.f);
+}
+// Let the main light follow a cut early. Leave a separate soft tail for
+// decaying notes. Both curves reach black at the original 1.15 s timeout.
+static inline float release59(float gain,uint32_t quietMs) {
+  if(quietMs<=holdMs) return 1.f;
+  if(quietMs>=holdMs+fadeMs) return 0.f;
+  const float elapsed=float(quietMs-holdMs);
+  const float first=.11f+.55f*smooth((gain-.80f)*5.f);
+  const float time=elapsed*(1.f/float(fadeMs));
+  const float tail=time*(.45f+.55f*time);
+  return (1.f-first*smooth(elapsed*(1.f/414.f)))*(1.f-smooth(tail));
 }
 
 // 5.4. Use short saturated ages for the two debounce windows. No clock
@@ -2354,20 +2415,23 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   if(!stable || b.kind!=2 || gapInMusic>3500u) s.cutReady=false;
   const bool fromCut=s.cutReady && gapInMusic>=1080u && full;
   if(full || soft) {
-    // Smooth only the low end of the range. Let strong attacks through
-    // immediately and release into a quiet verse over several frames.
-    // Equalise dim passages. The speaker has very few lit pixels,
-    // whereas storms, the mirror ball and the corona have hot highlights.
+    // Scale sparse images separately from the whole-panel fills. Let
+    // low notes glow without turning the next drum into a double flash.
     const float scale=s.active==4 ? 1.25f :
         (s.active==modeDisco || s.active==modeStorm ? .57f :
         (s.active==modeEclipse || s.active==modeLife ? .72f :
         (s.active==modeAurora ? .86f : 1.f)));
     const float base=.39f*scale;
-    const float target=soft ? base+.18f*focus : base+(1.f-base)*smooth((levelNow-.014f)*7.6f);
+    const float trim=s.active==4 || s.active==modeStage ? 1.49f :
+        (s.active==modeRoom ? 1.17f :
+        (s.active<=modeWeave || s.active==modeHypno ? 1.24f:1.f));
+    const float lowLight=scale*trim*(.45f+.071f*sat((faint-1.f)*.095f));
+    const float target=soft ? lowLight : fmaxf(scale*trim*.50f,
+                         base+(1.f-base)*smooth((levelNow-.014f)*7.6f));
     if(!s.awake || !stable) s.glowLevel=0.f;
     else if(now-s.lastAudio>holdMs) s.glowLevel=s.visible;
     if(full && target>=.999f) s.glowLevel=fminf(1.f,s.glowLevel+dt*20.f);
-    else s.glowLevel=track(s.glowLevel,target,dt,soft?7.f:12.f,4.0f);
+    else s.glowLevel=track(s.glowLevel,target,dt,soft?8.f:12.f,6.1f);
     s.awake=true;
     s.lastAudio=now;
   }
@@ -2386,7 +2450,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
     s.speed=0.f; s.lowBed=0.f;
     s.impactMean=s.zoomPeak=s.zoom=s.clapEdge=0.f;
   }
-  const float ceiling=s.awake ? 1.f-smooth((float(quietMs)-holdMs)/float(fadeMs)) : 0.f;
+  const float ceiling=s.awake ? release59(s.glowLevel,quietMs) : 0.f;
   if(!s.awake) s.glowLevel=0.f;
   s.visible=s.glowLevel*ceiling;
   s.returnGlow=track(s.returnGlow,0.f,dt,4.4f,4.4f);
@@ -2915,7 +2979,7 @@ static inline float sceneBlend(const Env& s) {
 }
 // Blend the two response profiles along with the actual scene transition.
 static inline float accentAmount(const Env& s) {
-  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f,0.f,0.f};
+  static constexpr float weight[modeCount]={1.f,.69f,.28f,.36f,1.f,.86f,.57f,0.f,.67f,.67f,.42f,0.f,0.f,0.f,.85f,0.f,0.f,0.f};
   const float before=weight[s.origin];
   return before+(weight[s.active]-before)*sceneBlend(s);
 }
@@ -6219,11 +6283,118 @@ static void sand57(Plate57& p,const Env& s,const Bands& b,float dt,bool live) {
   }
 }
 
+// C.K Fala światła. A diffuse field for the room and a folded front for
+// the panel. Keep both in step with the existing paired attack detector.
+// No frame buffer or extra FFT, no timer for either the light or palette.
+struct Room58 {
+  float warmth, blue, lift, tide, breath, swing;
+};
+static void room58(Room58& a,const Env& s,const Bands& b,float dt,bool live) {
+  if(s.visible<=0.f) {
+    if(!s.awake) a=Room58{};
+    SEGMENT.fill(BLACK);
+    return;
+  }
+  const int w=SEG_W,h=SEG_H;
+  if(w<=0 || h<=0) return;
+  const Expression& e=s.music;
+  const float floorMix=SEGMENT.speed*(1.f/255.f);
+  const float vox=s.phrase*(1.f/255.f);
+  const float build=climb30(s);
+  const float open=opening30(e.stage);
+  // A phrase brings in amber. Low notes turn the same sheet towards
+  // indigo, and top-heavy passages bring out the turquoise underside.
+  if(live) {
+    const float warm=smooth((.60f*vox+.55f*e.voice+.22f*e.note-.49f*e.low-.20f*e.air-.19f)*1.45f);
+    const float blue=smooth((.68f*e.air+.50f*e.body+.24f*e.low+.34f*build-.24f*vox-.23f)*1.5f);
+    a.warmth=track(a.warmth,warm,dt,3.8f,3.3f);
+    a.blue=track(a.blue,blue,dt,4.1f,2.4f);
+    a.breath=track(a.breath,vox,dt,5.3f,3.1f);
+    a.tide=track(a.tide,sat(e.low*.58f+b.sub*.60f),dt,7.6f,3.8f);
+    // Signed bend, driven by which side of the midrange has more energy.
+    a.swing=track(a.swing,sat(.5f+.94f*(e.note-e.body)+.32f*(e.voice-e.low)),dt,3.4f,3.4f);
+  }
+  // With only amplitude data, respond to volume without inventing drums.
+  // Leave headroom for the first attack after a rest, even at high fill.
+  const float envelope=sat(.30f*s.energy+.48f*e.swell+.22f*a.tide+.13f*e.voice);
+  a.lift=track(a.lift,envelope,dt,6.2f,3.9f);
+  // Visible quiet colours even after the second multiplication by
+  // s.visible. The floor is before the common fade, so it ends at zero.
+  const float quiet=highOf(.56f,.18f+.82f*a.lift);
+  const float baseBed=(.033f+.90f*floorMix)*quiet+.095f*a.lift+.056f*a.tide+.08f*build;
+  const float bed=highOf(baseBed,.163f*(1.f-smooth(a.lift*2.7f)));
+  const float duration=lowOf(210.f,highOf(132.f,s.period*.365f));
+  const float age=s.strokeAge/duration;
+  const Wave& front=s.pulse[0];
+  const float strike=front.level*(1.f-smooth(age))*(1.f-.34f*sat(age));
+  const float punch=sat((.78f+.22f*sat(s.zoomPeak))*strike+.09f*open);
+  const float power=bed+.99f*(1.f-.47f*bed)*punch+.12f*open;
+  // Travel between neighbouring saturated colours via violet and rose.
+  // Interpolating teal directly with orange would turn the room grey.
+  const float balance=a.warmth*2.08f-1.10f*a.blue;
+  const float ocean=smooth(-balance*1.25f);
+  const float rose=smooth(balance*1.50f);
+  const float sun=smooth((balance-.52f)*.85f);
+  const Ink back=mixInk(mixInk(mixInk({.17f,.012f,1.f},{.008f,.25f,.99f},ocean),
+                       {.60f,.007f,.74f},rose),{1.f,.012f,.18f},sun);
+  const Ink shore=mixInk(mixInk(mixInk({.62f,.048f,1.f},{.008f,1.f,.66f},ocean),
+                       {1.f,.036f,.34f},rose),{1.f,.43f,.018f},sun);
+  const Ink pearl=mixInk(mixInk(mixInk({.61f,.48f,1.f},{.15f,1.f,.93f},ocean),
+                       {1.f,.29f,.61f},rose),{1.f,.78f,.24f},sun);
+  const Ink accent=mixInk(pearl,{1.f,.79f,.58f},.33f*open);
+  const float r0=(front.radius-4.23f)*.164f, r1=(s.pulse[1].radius-4.23f)*.164f;
+  const float u0=front.level*(1.f-smooth((r0-1.10f)*1.73f));
+  const float u1=s.pulse[1].level*(1.f-smooth((r1-1.10f)*1.73f));
+  const float lift=.22f*quickSine(e.drift*2.f)+.14f*(a.breath-a.tide);
+  const float tilt=(a.swing-.50f)*.75f+.40f*quickCosine(e.drift);
+  const float angle=e.drift*3.f+.39f*quickSine(s.travel);
+  const float bend=.22f+.19f*a.tide+.10f*open;
+  const float wing=e.stage.leftWing?-1.f:1.f;
+  const float ix=2.f/w,iy=2.f/h;
+  const float hat=.13f*e.air+.28f*s.spark;
+  const float breadth=.31f+.24f*a.breath+.08f*build;
+  const float inv=1.f/breadth;
+  const Colour light={1.f,0.f,0.f,s.visible};
+  for(int i=0;i<w;++i) {
+    const float x=(i+.5f)*ix-1.f;
+    const float fold=quickSine(x*3.47f+angle);
+    const float contour=lift+x*tilt+bend*fold+.081f*quickSine(5.2f*x-2.f*e.drift);
+    const float trail=.40f+.34f*quickCosine(x*2.7f-angle);
+    const float beam=.45f+.55f*ridge(x-.65f*quickSine(s.voxPhase),.89f);
+    const float glint=hat*(.49f+.51f*quickSine(5.f*x+s.travel));
+    const float side=.23f*s.snap*ridge(x-.87f*wing,.84f);
+    const float beamPower=.15f+.23f*a.breath*beam+.14f*open;
+    const float shoulder=.18f+.25f*e.note+.15f*build;
+    const float second=-.60f+.42f*quickSine(x*3.1f-angle)+x*tilt*.46f;
+    const float warp=.18f*x*x;
+    for(int j=0;j<h;++j) {
+      const float y=(j+.5f)*iy-1.f;
+      const float q=y-contour;
+      const float d=fabsf(q)+warp;
+      const float swell=u0*ridge(d-r0,.399f)+u1*ridge(d-r1,.345f);
+      const float crest=u0*ridge(d-r0,.135f)+u1*ridge(d-r1,.115f);
+      const float satin=ridge(q*inv,1.f);
+      const float under=ridge(q-trail,.31f);
+      const float veil=ridge(y-second,.226f);
+      const float line=ridge(q,.099f);
+      const float skirt=smooth(.41f+q*.91f+.19f*fold);
+      const float curve=sat(.04f+.79f*skirt+.19f*satin+.28f*under+.17f*veil);
+      const float halo=sat(beamPower*satin+.33f*line+shoulder*under+.22f*swell+.26f*crest+.19f*veil);
+      const float depth=.62f+.14f*skirt+.15f*satin+.12f*under+.065f*fold;
+      const float local=power*depth+.14f*quiet*swell+.16f*quiet*crest+
+                        quiet*(bed+.10f+(.14f*punch))*(beamPower*satin+(.31f+glint)*line+.24f*under+(.15f+.18f*e.note)*veil+side);
+      const Ink color=mixInk(mixInk(back,shore,curve),accent,halo);
+      SEGMENT.setPixelColorXY(i,j,light.pixel(color*lowOf(1.34f,local)));
+    }
+  }
+}
+
 static void render(uint8_t startMode) {
   if(!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
   const int w=SEG_W,h=SEG_H;
   if(startMode==modeAtoms) { studioFrame<Molecule57>(startMode,atoms57); return; }
   if(startMode==modeSand) { studioFrame<Plate57>(startMode,sand57); return; }
+  if(startMode==modeRoom) { studioFrame<Room58>(startMode,room58); return; }
   if(startMode==modeStage) { stage30(); return; }
   if(startMode==modeEclipse) { eclipse30(); return; }
   if(startMode>=modePaint) { studioRender(startMode); return; }
@@ -6373,6 +6544,9 @@ static const char i30_atoms_name[] PROGMEM = "C.K Cząsteczki@,Czułość stopy;
 static void mode_i30_sand() { Infinity30::render(Infinity30::modeSand); }
 static const char i30_sand_name[] PROGMEM = "C.K Piasek Chladniego@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
 
+static void mode_i30_room() { Infinity30::render(Infinity30::modeRoom); }
+static const char i30_room_name[] PROGMEM = "C.K Fala światła@Światło tła,Czułość stopy;;;2f;sx=96,ix=170,o1=0,o2=0,o3=0";
+
 /////////////////////
 //  UserMod Class  //
 /////////////////////
@@ -6413,6 +6587,7 @@ class UserFxUsermod : public Usermod {
     strip.addEffect(255, &mode_i30_stage, i30_stage_name);
     strip.addEffect(255, &mode_i30_atoms, i30_atoms_name);
     strip.addEffect(255, &mode_i30_sand, i30_sand_name);
+    strip.addEffect(255, &mode_i30_room, i30_room_name);
     // strip.addEffect(255, &mode_your_effect, _data_FX_MODE_YOUR_EFFECT);
     // strip.addEffect(255, &mode_your_effect2, _data_FX_MODE_YOUR_EFFECT2);
     // strip.addEffect(255, &mode_your_effect3, _data_FX_MODE_YOUR_EFFECT3);
