@@ -1615,8 +1615,8 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 6.0 PL. All twenty effects share one music engine.
-// No periodic scene, direction, shape or flash changes.
+// Infinity30 | 6.1 PL. All twenty effects share one music engine.
+// Only the opt-in riser strobe runs a timed sequence after a musical trigger.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
 constexpr uint8_t mode4D=5, modeWeave=6, modeAurora=7, modeHypno=8, modeStorm=9, modeDisco=10;
@@ -1679,7 +1679,7 @@ struct Env {
   uint8_t origin:5, inputKind:2, softOpen:1;
   uint8_t binHistory[16];
   uint8_t strobePower; // non-zero only during a white riser highlight
-  uint16_t strobeHold:10, tipPeak:6; // 0..520 ms, 0..63 in the attack bands
+  uint16_t strobeHold:10, tipPeak:6; // 0 idle, 1 locked, 2..5 seconds latched. Attack bands 0..63.
   uint16_t strokeAge:10, tipMin:6;   // 0..1000 ms, 0..63 in the same bands
   float bottom; // short trough of the lowest two FFT bands
 };
@@ -1783,7 +1783,7 @@ static inline float beatSpan(float interval,float ref) {
   if(interval>1.61f*ref && interval<2.39f*ref) return interval*.5f;
   return interval;
 }
-// Only measured onsets enter the history. No scheduled beat or flash.
+// Only measured onsets enter the history. No scheduled beat.
 static void clockHit(Env& s,uint32_t now) {
   const uint32_t elapsed=now-s.lastHit;
   if(!s.seen || elapsed<270u || elapsed>2200u ||
@@ -2213,7 +2213,7 @@ static inline bool hasStrobe(uint8_t fx) {
   return fx==4 || fx==modeHypno || fx==modeStorm || fx==modeDisco || fx==modeStage;
 }
 // 5.9. Only the light gets the short, sensitive path. The full-band gate,
-// raw onset history, kick detector and strobe keep their original thresholds.
+// raw onset history and kick detector keep their original thresholds.
 // This meter examines the input before weak bands are removed.
 static float hushLevel(Env& s,const Bands& b,float dt,uint32_t gap,bool stable,bool full) {
   const float level=b.volume;
@@ -2338,7 +2338,7 @@ static void voiceCue(Env& s,const Bands& b,float dt,bool stable,bool full,bool s
 
 // A sweep must lift the FLOOR across a broad treble band. A single hat,
 // a few loud clicks, an isolated whistle or one jump to a constant hiss
-// must not arm a repeating flash. There is no periodic flash generator.
+// must not arm the opt-in strobe or the lighting director.
 // Compare successive ~130 ms windows. Repeated spikes with deep valleys
 // indicate fast percussion even when the treble is continually present.
 static bool risingNoise(Riser& r,const Bands& b,uint32_t gap,bool live) {
@@ -2379,10 +2379,99 @@ static bool risingNoise(Riser& r,const Bands& b,uint32_t gap,bool live) {
     return false;
   }
   if(r.proof<5u) ++r.proof;
-  // A new flash needs a further measured increase in the sustained floor.
+  // A new cue needs a further measured increase in the sustained floor.
   if(r.proof<3u || v<53u || v<r.base+26u || v<r.mark+16u) return false;
   r.mark=v;
   return true;
+}
+
+// 6.1 | One finite train per rising wash. Extra state lives in the
+// segment's step / aux words, unused elsewhere by these five effects.
+// When idle, keep four 150 ms readings and a running sum / age / crest.
+// When active, step is the start time. Use unsigned differences across
+// millis rollover. A locked train cannot be prolonged by a second crest.
+static void clearStrobe61(Env& s) {
+  s.strobeHold=0; s.strobePower=0;
+  SEGENV.step=0; SEGENV.aux0=SEGENV.aux1=0;
+}
+static bool wash61(const Bands& b,unsigned gap) {
+  // The strict detector can lose its history to a single quiet frame.
+  // This second path tolerates uneven treble and rejects isolated hats,
+  // flat hiss and a sudden level step by looking for several rising windows.
+  unsigned top=0,second=0,third=0;
+  for(unsigned k=11;k<=15;k++) {
+    unsigned v=b.bins[k];
+    if(v>top) {third=second;second=top;top=v;}
+    else if(v>second) {third=second;second=v;}
+    else if(v>third) third=v;
+  }
+  const unsigned air=b.bins[13]+b.bins[14]+b.bins[15];
+  const unsigned x=(third>=8u && air>=32u && 8u*third>=top)?
+                     (3u*third+second+2u)/4u:0u;
+  const unsigned span=(SEGENV.aux1&255u)+gap;
+  const unsigned oldPeak=SEGENV.aux1>>8;
+  const unsigned peak=oldPeak>x?oldPeak:x;
+  const unsigned sum=SEGENV.aux0+x*gap;
+  if(span<150u) {
+    SEGENV.aux0=uint16_t(sum);
+    SEGENV.aux1=uint16_t((peak<<8)|span);
+    return false;
+  }
+  SEGENV.aux0=SEGENV.aux1=0;
+  const unsigned mean=(sum+span/2u)/span;
+  const unsigned last=(peak*5u<=mean*7u+25u && mean>8u)?(4u*mean-peak+1u)/3u:0u;
+  const uint32_t seq=SEGENV.step;
+  SEGENV.step=(seq<<8)|last;
+  const unsigned a=seq>>24,b1=(seq>>16)&255u,c=(seq>>8)&255u,d=seq&255u;
+  if(a<10u || b1<10u || c<10u || d<10u || last<41u || last<a+21u+a/4u)return false;
+  const unsigned steps=(b1>=a+3u)+(c>=b1+3u)+(d>=c+3u)+(last>=d+3u);
+  return steps>=3u && b1+7u>=a && c+7u>=b1 && d+7u>=c && last+7u>=d &&
+         c>=a+7u && last>=c+7u && b1<=a+54u && c<=b1+54u && d<=c+54u && last<=d+54u;
+}
+static inline unsigned duration61(unsigned slider) {
+  // Preserve the old off range. Values 19..21 / 22..24 / 25..27 / 28..31.
+  return slider<19u?0u:slider<22u?2u:slider<25u?3u:slider<28u?4u:5u;
+}
+static void train61(Env& s,const Bands& b,uint8_t id,unsigned gap,
+                    bool first,bool live,bool shower) {
+  if(!hasStrobe(id))return;
+  const unsigned seconds=duration61(SEGMENT.custom3);
+  if(first) clearStrobe61(s);
+  s.strobePower=0;
+  if(!SEGMENT.check3 || !seconds || b.kind!=2 || gap>300u || !s.awake ||
+     (!live && (!s.strobeHold || s.fullAge>=180u))) {
+    clearStrobe61(s);return;
+  }
+  if(!s.strobeHold && gap>100u) {clearStrobe61(s);return;}
+  if(!gap && !s.strobeHold)return;
+  const uint32_t now=s.last;
+  if(s.strobeHold==1u) {
+    // Stay locked while the same riser is climbing. A new wash must
+    // be measured after the cooldown. No timer can create a trigger.
+    if(shower)SEGENV.step=now;
+    else if(now-SEGENV.step>=1500u && (!s.riser.now || s.riser.now<85u))clearStrobe61(s);
+    return;
+  }
+  if(!s.strobeHold) {
+    if(!shower && !wash61(b,gap))return;
+    s.strobeHold=seconds;
+    SEGENV.step=now;SEGENV.aux0=SEGENV.aux1=0;
+  }
+  const unsigned duration=1000u*s.strobeHold;
+  const uint32_t age=now-SEGENV.step;
+  if(age>=duration) {
+    s.strobeHold=1u;SEGENV.step=now;return;
+  }
+  // 6, 8, 11 or 13 distinct pulses. First starts at the trigger, last
+  // ends at the selected boundary. No catch-up flashes after missed frames.
+  static constexpr uint8_t spaces[4]={5,7,10,12};
+  const unsigned n=spaces[s.strobeHold-2u];
+  const unsigned width=110u, span=duration-width;
+  // A dropout cannot split a pulse into two. After a lost frame wait
+  // for the next dark gap before lighting the battens again.
+  if((age*n)%span>=width*n)SEGENV.aux0=0;
+  else if(!live)SEGENV.aux0=1;
+  else if(!SEGENV.aux0)s.strobePower=uint8_t(176.f*sat(s.visible)+.5f);
 }
 
 static inline float level60(const Bands& b) {
@@ -2894,19 +2983,9 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   }
   direct30(s,b,dt,gap,stable,full||soft,kicked,followUp,snapRise,shower,fromCut,rise,punchRise);
   musicalMotion(s,b,detail,id,dt,kicked,snapRise,returning);
-  // Regular coloured kicks and optional white highlights are independent.
-  // c3 is a 5-bit control. The upper range is opt-in. A gentle scene in
-  // either half of a mix vetoes the sharp accent. One shared holdoff.
-  const uint8_t power=accent && hasStrobe(id) && hasStrobe(s.active) &&
-                      (s.fade>=1.f || hasStrobe(s.origin)) && SEGMENT.custom3>=19 ?
-                      uint8_t(63+16*(SEGMENT.custom3-19)) : 0;
-  s.strobeHold=(gap>=s.strobeHold) ? 0u : uint16_t(s.strobeHold-gap);
-  if(!power || !live || !s.riser.now || s.strobeHold<=462u || kicked || followUp)
-    s.strobePower=0;
-  if(power && shower && !s.strobeHold && !kicked && !followUp) {
-    s.strobePower=power;
-    s.strobeHold=520; // 58 ms highlight, at least 520 ms between starts
-  }
+  // The effect selected in the UI owns the opt-in even when a mix
+  // changes scenes. Kicks and double hits remain separate colour cues.
+  train61(s,b,id,gap,first,live,shower);
   if(kicked) s.flash=accent ? 1.f : 0.f;
   else if(!accent || !s.seen || !b.kind) s.flash=0.f;
   else if(s.flash>0.f) {
@@ -3877,14 +3956,14 @@ struct KickColour {
   float mix,red,green,blue,gain;
   bool sharp;
   void prepare(Env& s,int w,int h,const uint32_t* pixels,unsigned copies) {
+    if(s.last==s.lastHit) s.kickRGB=dominantColour(w,h,pixels,copies);
     sharp=s.strobePower!=0;
     if(sharp) {
-      // Only illuminate existing contours. Leave the dark gaps untouched.
+      // Light existing contours as well as the separate side battens.
       gain=s.strobePower*(1.f/255.f);
       mix=red=green=blue=0.f;
       return;
     }
-    if(s.last==s.lastHit) s.kickRGB=dominantColour(w,h,pixels,copies);
     mix=s.kickRGB ? .68f : 0.f;
     red=((s.kickRGB>>16)&255u)*(mix/255.f);
     green=((s.kickRGB>>8)&255u)*(mix/255.f);
@@ -6042,6 +6121,37 @@ static void __attribute__((noinline)) lightRig30(const Env& s,const Score60 *mem
     }
   }
 }
+// A pair of cool white battens on each side is visible even on an
+// almost black pattern. Leave the centre, master brightness and normal
+// RGBW handling to the original effect and WLED. No extra frame buffer.
+static void lamps61(const Env& s) {
+  if(!s.strobePower)return;
+  const int w=SEG_W,h=SEG_H;
+  if(w<=0 || h<=0)return;
+  for(int x=0;x<(w+1)/2;x++) {
+    const float u=(x+.5f)*30.f/w;
+    const float d=lowOf(fabsf(u-3.f),fabsf(u-9.f));
+    if(w>=12 && d>=2.f)continue;
+    const unsigned k=(d<1.f || w<12)?s.strobePower:(s.strobePower>>2);
+    const unsigned cold=(d<1.f || w<12)?k*7u/8u:k/2u;
+    const unsigned white=(cold<<16)|(((cold+k)>>1)<<8)|k;
+    for(int y=0;y<h;y++) {
+      for(int pass=0;pass<2;pass++) {
+        const int col=pass?w-1-x:x;
+        if(pass && col==x)break;
+        const uint32_t old=SEGMENT.getPixelColorXY(col,y);
+        const uint32_t m=old&0xff000000u;
+        uint32_t out=m;
+        for(unsigned shift=0;shift<=16u;shift+=8u) {
+          const uint32_t mask=255u<<shift;
+          out|=(old&mask)>(white&mask)?(old&mask):(white&mask);
+        }
+        SEGMENT.setPixelColorXY(col,y,out);
+      }
+    }
+  }
+}
+
 static void stage30() {
   const bool first=SEGENV.call==0;
   bool memory=false;
@@ -6062,6 +6172,7 @@ static void stage30() {
   if(p)update60(*p,s,b,fminf(.10f,gap*.001f),fresh && b.kind && s.awake && s.lastAudio==now);
   if(s.visible<=0.f) {SEGMENT.fill(BLACK); return;}
   lightRig30(s,p);
+  lamps61(s);
 }
 
 // 5.7 | C.K Cząsteczki. A musical ball-and-stick sculpture. The colours
@@ -6876,29 +6987,7 @@ static void nova60(Nova60& a,const Env& s,const Bands& b,float dt,bool live) {
   present30(a.sky,unsigned(256.f*sat(s.visible)+.5f));
 }
 
-static void render(uint8_t startMode) {
-  if(!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
-  const int w=SEG_W,h=SEG_H;
-  if(startMode==modeAtoms) { studioFrame<Molecule57>(startMode,atoms57); return; }
-  if(startMode==modeSand) { studioFrame<Plate57>(startMode,sand57); return; }
-  if(startMode==modeRoom) { studioFrame<Room58>(startMode,room58); return; }
-  if(startMode==modeMeter) { studioFrame<Meter60>(startMode,meter60); return; }
-  if(startMode==modeNova) { studioFrame<Nova60>(startMode,nova60); return; }
-  if(startMode==modeStage) { stage30(); return; }
-  if(startMode==modeEclipse) { eclipse30(); return; }
-  if(startMode>=modePaint) { studioRender(startMode); return; }
-  const bool first=SEGENV.call==0, grid=w==30 && h==30;
-  // Try the scratch area only on entry. If the segment cannot accommodate
-  // it, keep the same music engine and draw to the WLED buffer directly.
-  const bool canvas=first && grid && SEGENV.allocateData(sizeof(Env)+900*sizeof(uint32_t));
-  if(!canvas && !SEGENV.allocateData(sizeof(Env))) FX_FALLBACK_STATIC;
-  uint8_t* storage=SEGENV.data;
-  if(!storage) FX_FALLBACK_STATIC;
-  Env& s=*reinterpret_cast<Env*>(storage);
-  const uint32_t now=strip.now;
-  if(first) { reset(s,startMode,now); s.hasCanvas=canvas; }
-  advance(s,listen(),startMode,now,first);
-  if(s.visible<=0.f) { SEGMENT.fill(BLACK); return; }
+static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,int h) {
   const float f=sceneBlend(s);
   const float opacity=(s.active==mode4D?f:0.f)+(s.origin==mode4D?1.f-f:0.f);
   const float sky=(s.active==modeAurora?f:0.f)+(s.origin==modeAurora?1.f-f:0.f);
@@ -6989,6 +7078,32 @@ static void render(uint8_t startMode) {
   if(storm>0.f) drawStorm(s,storm);
   if(disco>0.f) drawDisco(s,disco);
 }
+static void render(uint8_t startMode) {
+  if(!strip.isMatrix || !SEGMENT.is2D()) FX_FALLBACK_STATIC;
+  const int w=SEG_W,h=SEG_H;
+  if(startMode==modeAtoms) { studioFrame<Molecule57>(startMode,atoms57); return; }
+  if(startMode==modeSand) { studioFrame<Plate57>(startMode,sand57); return; }
+  if(startMode==modeRoom) { studioFrame<Room58>(startMode,room58); return; }
+  if(startMode==modeMeter) { studioFrame<Meter60>(startMode,meter60); return; }
+  if(startMode==modeNova) { studioFrame<Nova60>(startMode,nova60); return; }
+  if(startMode==modeStage) { stage30(); return; }
+  if(startMode==modeEclipse) { eclipse30(); return; }
+  if(startMode>=modePaint) { studioRender(startMode); return; }
+  const bool first=SEGENV.call==0, grid=w==30 && h==30;
+  // Try the scratch area only on entry. If the segment cannot accommodate
+  // it, keep the same music engine and draw to the WLED buffer directly.
+  const bool canvas=first && grid && SEGENV.allocateData(sizeof(Env)+900*sizeof(uint32_t));
+  if(!canvas && !SEGENV.allocateData(sizeof(Env))) FX_FALLBACK_STATIC;
+  uint8_t* storage=SEGENV.data;
+  if(!storage) FX_FALLBACK_STATIC;
+  Env& s=*reinterpret_cast<Env*>(storage);
+  const uint32_t now=strip.now;
+  if(first) { reset(s,startMode,now); s.hasCanvas=canvas; }
+  advance(s,listen(),startMode,now,first);
+  if(s.visible<=0.f) { SEGMENT.fill(BLACK); return; }
+  scene61(s,startMode,storage,grid,w,h);
+  lamps61(s);
+}
 } // namespace Infinity30
 static void mode_infinity4d()  { Infinity30::render(Infinity30::mode4D); }
 static const char _data_FX_MODE_INFINITY4D[] PROGMEM = "C.K Sześcian 4D@,Czułość stopy,,,,Miks efektów,Zmiana kierunku,Błysk;;!;2f;ix=170,pal=11,o1=0,o2=1,o3=1";
@@ -6999,7 +7114,7 @@ static void mode_i30_plasma()  { Infinity30::render(3); }
 static void mode_i30_sub()     { Infinity30::render(4); }
 static void mode_i30_weave()   { Infinity30::render(Infinity30::modeWeave); }
 #define I30_CONTROLS "@,Czułość stopy,,,,Miks efektów,Zmiana kierunku,Błysk;;;2f;ix=170,o1=0,o2=1,o3=1"
-#define I30_STROBE "@,Czułość stopy,,,Strobo od 60%,Miks efektów,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1"
+#define I30_STROBE "@,Czułość stopy,,,Strobo 60%+ 2-5s,Miks efektów,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1"
 static const char i30_mandala_name[] PROGMEM = "C.K Neonowa mandala" I30_CONTROLS;
 static const char i30_rings_name[]   PROGMEM = "C.K Kręgi bez końca" I30_CONTROLS;
 static const char i30_lotus_name[]   PROGMEM = "C.K Cyfrowy lotos" I30_CONTROLS;
@@ -7026,7 +7141,7 @@ static void mode_i30_eclipse() { Infinity30::render(Infinity30::modeEclipse); }
 static const char i30_eclipse_name[] PROGMEM = "C.K Zaćmienie@,Czułość stopy,,,,Orbita,Zmiana kierunku,Błysk;;;2f;ix=170,o1=1,o2=1,o3=1";
 
 static void mode_i30_stage() { Infinity30::render(Infinity30::modeStage); }
-static const char i30_stage_name[] PROGMEM = "C.K Realizator@,Czułość stopy,,,Strobo od 60%,Odwrócony beat,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1";
+static const char i30_stage_name[] PROGMEM = "C.K Realizator@,Czułość stopy,,,Strobo 60%+ 2-5s,Odwrócony beat,Zmiana kierunku,Błysk;;;2f;ix=170,c3=0,o1=0,o2=1,o3=1";
 
 static void mode_i30_atoms() { Infinity30::render(Infinity30::modeAtoms); }
 static const char i30_atoms_name[] PROGMEM = "C.K Cząsteczki@,Czułość stopy;;;2f;ix=170,o1=0,o2=0,o3=0";
