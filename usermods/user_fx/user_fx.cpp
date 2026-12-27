@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 6.1 PL. All twenty effects share one music engine.
+// Infinity30 | 6.2 PL. All twenty effects share one music engine.
 // Only the opt-in riser strobe runs a timed sequence after a musical trigger.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -1637,12 +1637,28 @@ struct Direction30 {
   bool rhythm:1, hard:1, singing:1, used:1, softScene:1, pending:1, rested:1, fullFan:1;
 };
 static_assert(sizeof(Direction30)==10,"C.K lighting budget");
+// Q0.16 for bounded visual envelopes. Keep the low-band measurements,
+// timing, positions and phase accumulators in their original precision.
+struct Level62 {
+  uint16_t q;
+  operator float() const {return float(q)*(1.f/65535.f);}
+  Level62& operator=(float x) {
+    q=x<=0.f?0u:(x>=1.f?65535u:uint16_t(x*65535.f+.5f));
+    return *this;
+  }
+};
+// Five short observations of the upper spectrum. All state is per segment.
+struct Wash62 {
+  uint16_t sum;
+  uint8_t span, peak, present, mixed;
+  uint8_t history[4], progress:3, texture:5, lock;
+};
 struct Expression {
   // Five peak references in Q2.14. Even the quiet input boost is <= 2.45.
   uint16_t peak[5];
   Direction30 stage;
-  float low, body, note, voice, air;
-  float warm, swell, drift, bloom, push, dimensional;
+  Level62 low, body, note, voice, air, warm, swell, bloom;
+  float drift, push, dimensional;
 };
 struct Riser {
   uint8_t now, bed, span, base, proof, mark, high, mean;
@@ -1657,32 +1673,42 @@ struct Env {
   Riser riser;
   uint16_t intervals[6];
   float period, lowBed, confidence;
-  float previous, floorLevel, valley, bass, mid, treble, presence, energy;
+  // The preceding FFT already contains the previous weighted bass.
+  // Volume-only input has no bins and keeps its independent sample.
+  uint16_t memoryMs;
+  Level62 previousVolume;
+  float floorLevel, valley, bass, mid, treble, presence, energy;
   float hit, chord, spark, snap, flash, fade, phase, speed, travel, tint, hue;
-  float weight, lead, sheen, visible, returnGlow, voxPhase;
-  // Three redundant previous readings now come directly from binHistory.
+  Level62 weight, returnGlow;
+  float lead, sheen, visible, voxPhase;
+  uint32_t anchorMs;
+  // Transient deltas come from the preceding per-band snapshot.
   float noise, glowLevel;
   // 5.9: independent quiet meter, still 320 bytes in total.
   uint8_t micQ3, spread;
   uint8_t toneMask, volumeHold;
   uint16_t fullAge;
   uint8_t softProof, phrase;
-  float impactMean, zoomPeak, zoom, clapEdge;
+  Level62 impactMean, clapEdge;
+  float zoomPeak, zoom;
   bool awake:1, waitingDrop:1, peak:1, armed:1, seen:1, backwards:1, hasCanvas:1, innerOpen:1;
 
   uint8_t innerLight, strokePeak, strokeFloor;
   Wave pulse[2];
-  float support, depth, emphasis, foundation;
+  Level62 support, depth, emphasis, foundation;
+  uint8_t bandPeak[16];
+  Wash62 wash;
   bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1, repeatHit:1, cutReady:1;
-  // Keep the 320-byte budget. Five bits are needed for effect 16.
+  // Keep the 320-byte budget, including the 16 references and wash history.
   uint8_t active:5, samples:3;
   uint8_t origin:5, inputKind:2, softOpen:1;
   uint8_t binHistory[16];
   uint8_t strobePower; // non-zero only during a white riser highlight
-  uint16_t strobeHold:10, tipPeak:6; // 0 idle, 1 locked, 2..5 seconds latched. Attack bands 0..63.
+  uint16_t strobeHold:3, preview:2, tentative:1, bridge:4, tipPeak:6; // 0 idle, 1 locked, 2..5 seconds latched. Attack bands 0..63.
   uint16_t strokeAge:10, tipMin:6;   // 0..1000 ms, 0..63 in the same bands
   float bottom; // short trough of the lowest two FFT bands
 };
+static_assert(sizeof(Env)<=320,"C.K 6.2 per-segment RAM");
 static inline __attribute__((always_inline)) float sat(float x) { return x < 0.f ? 0.f : (x>1.f ? 1.f : x); }
 static inline __attribute__((always_inline)) float smooth(float x) { x=sat(x); return x*x*(3.f-2.f*x); }
 static inline float wrap(float x,float period) {
@@ -1744,6 +1770,25 @@ static Bands listen() {
 struct Details {
   float kick, lowNote, melody, brilliance, voice, clap, hat, hiss;
 };
+// 6.2 | Independent peak references for the 16 microphone bands.
+// One step per 64 ms, independent of frame rate. A weak band can get
+// at most 65% extra weight. A quiet/missing band is never invented.
+static inline void tune62(Env& s,const Bands& b,unsigned gap,bool stable,bool live) {
+  if(!s.awake || !stable || b.kind!=2) {memset(s.bandPeak,0,sizeof(s.bandPeak));return;}
+  unsigned count=((s.last&63u)<gap)?1u:0u;
+  if(gap>=64u)count=(gap+((s.last-gap)&63u))>>6;
+  for(unsigned n=0;n<16;n++) {
+    unsigned v=s.bandPeak[n];
+    const unsigned down=count*(1u+(v>>6));
+    v=v>down?v-down:0u;
+    if(live && v<b.bins[n])v=b.bins[n];
+    s.bandPeak[n]=uint8_t(v);
+  }
+}
+static inline float trim62(const Env& s,unsigned n) {
+  const float ref=float(s.bandPeak[n]);
+  return 1.f+.65f*sat((166.f-ref)*.0085f)*sat((ref-10.f)*.05f);
+}
 static Details analyseBins(Env& s,const Bands& b,bool fresh) {
   Details m{};
   float up[16];
@@ -1752,6 +1797,8 @@ static Details analyseBins(Env& s,const Bands& b,bool fresh) {
     const int delta=v-int(s.binHistory[n]);
     s.binHistory[n]=uint8_t(v);
     up[n]=(fresh && b.kind==2 && delta>5) ? (delta-5)/250.f : 0.f;
+    // Keep absolute attack, volume, silence and raw meter thresholds.
+    if(n>=5 && up[n]>0.f) up[n]=sat(up[n]*trim62(s,n));
   }
   // 0 is the sustained low end. A concurrent rise at 1 and 2 favours a
   // drum, while a narrow peak at 3 or 4 often belongs to a pitched note.
@@ -1774,7 +1821,7 @@ static inline float tempoBPM(const Env& s) {
   return s.samples ? 60000.f/s.period : 0.f;
 }
 static inline void forgetTempo(Env& s) {
-  s.period=neutralMs; s.confidence=0.f;
+  s.period=neutralMs; s.confidence=0.f; s.memoryMs=0; s.tentative=false; s.bridge=0;
   s.samples=0; s.seen=false;
 }
 // A single long gap can be a missed kick. For a fresh measurement prefer
@@ -1790,13 +1837,61 @@ static void clockHit(Env& s,uint32_t now) {
      (elapsed>1100u && (!s.samples || float(elapsed)>2.35f*s.period))) {
     // A musical breakdown clears the clock, but the last speed can
     // seed a new measurement until the segment actually falls silent.
-    s.samples=0; s.confidence=0.f;
+    s.samples=0; s.confidence=0.f; s.tentative=s.memoryMs!=0;
   } else {
     uint16_t* v=s.intervals;
     if(s.samples<6) ++s.samples;
     for(int j=s.samples-1;j>0;--j) v[j]=v[j-1];
     v[0]=uint16_t(elapsed);
     float target=0.f, factor=0.f;
+    // 6.2 | A short breakdown with sound is different from real silence.
+    // Keep the period from a stable passage, never its phase. An isolated
+    // displaced or missing hit must not turn a 1.5-beat gap into a new BPM.
+    // Still keep the actual spacing, so three coherent intervals can
+    // confirm a change of tempo (even a genuine switch to half time).
+    const bool lost=s.samples<=2 || s.tentative;
+    const bool displaced=s.period<640.f && fabsf(beatSpan(v[0],s.period)-s.period)>.203f*s.period;
+    if(s.memoryMs && (lost || displaced || (s.bridge && s.period<635.f))) {
+      const float ref=s.period;
+      const float deviation=fabsf(beatSpan(v[0],ref)-ref);
+      bool consistent=false;
+      float mean=ref;
+      if(s.samples>=3) {
+        mean=(v[0]+v[1]+v[2])*(1.f/3.f);
+        const float span=fmaxf(fabsf(v[0]-mean),fmaxf(fabsf(v[1]-mean),fabsf(v[2]-mean)));
+        consistent=span<.105f*mean && mean>=270.f && mean<=1100.f;
+      }
+      // Do not accept the common 3:2 ambiguity through a breakdown
+      // unless a fourth similar interval independently confirms it.
+      const bool harmonic=mean>1.38f*ref && mean<1.62f*ref;
+      const bool extra=s.samples>=4 && fabsf(v[3]-mean)<.105f*mean;
+      if(consistent && (!harmonic || extra) && fabsf(mean-ref)>.105f*ref) {
+        s.period=mean; s.samples=3; s.confidence=.89f;
+        s.memoryMs=8000u; s.tentative=false;
+      } else if(deviation>.155f*ref) {
+        s.tentative=true;
+        s.confidence*=.75f;
+      } else {
+        const bool pair=s.samples>=2 && fabsf(beatSpan(v[1],ref)-ref)<.155f*ref;
+        float estimate=beatSpan(v[0],ref);
+        if(pair)estimate=.5f*(estimate+beatSpan(v[1],ref));
+        const bool bridging=s.bridge && s.period<635.f;
+        s.period+=(bridging?(consistent?.18f:(pair?.065f:.026f)):
+                   (consistent && pair)?.44f:(pair?.23f:.10f))*(estimate-ref);
+        if(pair) {
+          s.confidence=consistent?.94f:.78f;
+          s.tentative=false;
+          if(consistent || (s.samples>=3 && fabsf(beatSpan(v[2],ref)-ref)<.15f*ref)) {
+            s.memoryMs=8000u;
+            s.samples=3;  // prune irregular intervals before ordinary tracking
+          }
+        } else {
+          s.tentative=true; s.confidence=.53f;
+        }
+      }
+      s.lastHit=now; s.seen=true;
+      return;
+    }
     if(s.samples<3) {
       // Only a prior for interpreting the first one or two observations.
       const float ref=fmaxf(525.f,s.period);
@@ -1829,6 +1924,12 @@ static void clockHit(Env& s,uint32_t now) {
     }
     target=fminf(1100.f,fmaxf(270.f,target));
     s.period+=factor*(target-s.period);
+    if(s.samples>=3 && s.confidence>=.72f &&
+        fabsf(beatSpan(v[0],s.period)-s.period)<.122f*s.period &&
+        fabsf(beatSpan(v[1],s.period)-s.period)<.125f*s.period &&
+        fabsf(beatSpan(v[2],s.period)-s.period)<.140f*s.period) {
+      s.memoryMs=8000u; s.tentative=false;
+    }
   }
   s.lastHit=now; s.seen=true;
 }
@@ -1932,11 +2033,11 @@ static void direct30(Env& s,const Bands& b,float dt,unsigned elapsed,bool stable
   const unsigned wait=a.spaceMs;
   a.openMs=elapsed>=a.openMs?0:uint16_t(a.openMs-elapsed);
   a.risingMs=elapsed>=a.risingMs?0:uint16_t(a.risingMs-elapsed);
-  if(!s.riser.now) a.used=false;
+  if(!s.riser.now && !s.wash.lock) a.used=false;
   // Only consecutive measured rises refresh the build. A constant hiss or
   // a held cymbal loses its influence, including while the level stays high.
   if(shower && !a.used) a.risingMs=820;
-  if(!s.riser.now && a.risingMs>570) a.risingMs=570;
+  if(!s.riser.now && !s.wash.lock && a.risingMs>570) a.risingMs=570;
   const float scale=fminf(1.40f,fmaxf(.66f,475.f/s.period));
   const float beat=a.drums*(1.f-.71f*dt*scale)+(kicked?84.f:extra?17.f:0.f);
   const float upper=a.edges*(1.f-.72f*dt)+(snare?21.f:hat?16.f:0.f);
@@ -2385,13 +2486,113 @@ static bool risingNoise(Riser& r,const Bands& b,uint32_t gap,bool live) {
   return true;
 }
 
+// 6.2 | Some microphone profiles report a visible top octave but almost
+// nothing in the neighbouring bins. Look for an increasing, sustained
+// treble floor. Require independent energy below the uppermost octave.
+// With only one high bin, require a broad midrange and a longer rise.
+// A single whistle, isolated hats and steady noise cannot qualify alone.
+static bool sparse62(Env& s,const Bands& b,unsigned gap,bool live) {
+  Wash62& w=s.wash;
+  if(!live || gap>100u || b.kind!=2) { w=Wash62{}; return false; }
+  if(!gap) return false;
+  unsigned top=0,second=0,mid=0,layers=0;
+  for(unsigned j=8;j<=15;j++) {
+    const unsigned raw=b.bins[j];
+    if(j<11) {
+      if(raw>=14u)++layers;
+      if(raw>mid)mid=raw;
+    } else {
+      // Measure slope before gain. Recovery of a peak tracker after a loud
+      // passage must never create a rise in a physically constant sound.
+      const unsigned v=raw;
+      if(v>top) {second=top;top=v;} else if(v>second)second=v;
+    }
+  }
+  const unsigned gain=unsigned(4.f*fmaxf(trim62(s,13),fmaxf(trim62(s,14),trim62(s,15)))+.5f);
+  const unsigned air=b.bins[13]+b.bins[14]+b.bins[15];
+  const bool upper=air>=14u && top>=17u;
+  const bool broad=second>=8u && (mid>=12u || b.bins[11]+b.bins[12]>=9u);
+  const bool thin=(b.bins[15]>=16u && layers>=2u && mid>=29u);
+  const unsigned x=upper ? (top*3u+second+2u)/4u : 0u;
+  // 2 ms units guarantee that even the final window is shorter than 256
+  // units. The sum fits in 16 bits at full level. One observation lasts
+  // about 360 ms, long enough to average the uneven microphone FFT frames.
+  const unsigned part=gap>60u?30u:(gap+((s.last-gap)&1u))>>1;
+  const unsigned span=w.span+part;
+  if(upper && (broad || thin))w.present+=part;
+  if(upper && broad)w.mixed+=part;
+  if(x>w.peak)w.peak=uint8_t(x);
+  w.sum=uint16_t(w.sum+part*x);
+  if(span<180u) {w.span=uint8_t(span);return false;}
+  const unsigned mean=(w.sum+span/2u)/span;
+  const bool strong=w.mixed*2u>=span;
+  // A slow lone synth tone has no short variations within a window.
+  // Leave rising noise room to fluctuate without accepting isolated hats.
+  const unsigned history=(w.texture<<1) | unsigned(w.peak*10u>mean*12u+15u);
+  w.texture=history&31u;
+  const bool valid=w.present*2u>=span && mean>=12u &&
+                   w.peak*10u<=mean*21u+56u;
+  const int value=valid?int(mean):0;
+  w.span=w.peak=w.present=w.mixed=0; w.sum=0;
+  const int a=w.history[0],b1=w.history[1],c=w.history[2],d=w.history[3],e=value;
+  w.history[0]=uint8_t(b1); w.history[1]=uint8_t(c);
+  w.history[2]=uint8_t(d); w.history[3]=uint8_t(e);
+  if(!e) {
+    w.progress=0;
+    if(!d)w=Wash62{};
+    return false;
+  }
+  if(w.lock) {
+    if(e*5<3*w.lock && d*5<3*w.lock)w=Wash62{};
+    return false;
+  }
+  // Estimate the trend with all five readings. Require a rise in both
+  // halves and reject steps, level fluctuations, and percussion gaps.
+  const int steps=(a && b1>=a+3)+(b1 && c>=b1+3)+(c && d>=c+3)+(d && e>=d+3);
+  w.progress=uint8_t(steps);
+  if(!a || !b1 || !c || !d || e*int(gain)<(strong?175:212)) return false;
+  const int spread=e-a, slope=2*spread+d-b1;
+  // Repeated sharp hi-hats over a dominant bass line can mimic a
+  // sweep. Require a stronger rise or a smoother treble envelope.
+  if(w.texture==31u && s.lowBed>.70f && 3*spread<2*a)return false;
+  if(w.texture==31u && s.lowBed>.50f && (c+10<b1 || d+10<c))return false;
+  const int tolerance=4+a/9;
+  const bool sustained=c>=a+4 && e>=c+4 && d>=a+7 && e>=b1+6;
+  const bool grain=w.texture && (w.texture&(w.texture-1u));
+  if(!strong && !grain && (5*spread<4*a+5 || spread<36 || e<92))return false;
+  // A brief dip between two increasing pairs is common with a narrow
+  // microphone response. Accept only with clear separation of the pairs.
+  const bool uneven=!strong && grain && steps>=2 && slope>55+a/3 && spread>23+a/8 &&
+       b1>=a-12 && c>=a-12 && d>=a+10 && e>=d-5 && e>=c+6 &&
+       d+e>a+b1+38+a/4 && b1<a+spread*3/4+5 && d>e-spread*3/4-5 &&
+       (d-c)*4<3*spread+9;
+  if(!uneven && (steps<3 || spread<11+a/9 || slope<33+a/3 || !sustained ||
+     b1+tolerance<a || c+tolerance<b1 || d+tolerance<c || e+tolerance<d ||
+     4*(b1-a)>3*spread+9 || 4*(c-b1)>3*spread+9 ||
+     4*(d-c)>3*spread+9 || 4*(e-d)>3*spread+9))return false;
+  w.lock=uint8_t(e); w.progress=0;
+  return true;
+}
+
+// A broadband trigger that only climbed relative to one recent dip must
+// also clear the mean of the earlier windows. A fast sweep from quiet
+// may have started before these readings are available.
+static bool noiseConfirmed62(const Env& s) {
+  const Wash62& w=s.wash;
+  const uint8_t* v=w.history;
+  if(!v[0] || !v[1])return (!v[2] || !v[3] || v[3]>=v[2]+7u+(v[3]>230u?0u:v[2]/15u));
+  if(!v[2] || !v[3])return false;
+  const unsigned initial=v[0]+v[1], newest=v[2]+v[3];
+  return newest>=initial+18u+initial/11u || (w.span>=70u &&
+         2u*w.sum>=(initial+29u+initial/6u)*w.span);
+}
 // 6.1 | One finite train per rising wash. Extra state lives in the
 // segment's step / aux words, unused elsewhere by these five effects.
 // When idle, keep four 150 ms readings and a running sum / age / crest.
 // When active, step is the start time. Use unsigned differences across
 // millis rollover. A locked train cannot be prolonged by a second crest.
 static void clearStrobe61(Env& s) {
-  s.strobeHold=0; s.strobePower=0;
+  s.strobeHold=0; s.preview=0; s.strobePower=0;
   SEGENV.step=0; SEGENV.aux0=SEGENV.aux1=0;
 }
 static bool wash61(const Bands& b,unsigned gap) {
@@ -2434,34 +2635,39 @@ static inline unsigned duration61(unsigned slider) {
 }
 static void train61(Env& s,const Bands& b,uint8_t id,unsigned gap,
                     bool first,bool live,bool shower) {
-  if(!hasStrobe(id))return;
-  const unsigned seconds=duration61(SEGMENT.custom3);
+  const bool monitor=id==modeMeter;
+  if(!monitor && !hasStrobe(id))return;
+  const unsigned seconds=monitor?2u:duration61(SEGMENT.custom3);
   if(first) clearStrobe61(s);
   s.strobePower=0;
-  if(!SEGMENT.check3 || !seconds || b.kind!=2 || gap>300u || !s.awake ||
-     (!live && (!s.strobeHold || s.fullAge>=180u))) {
+  unsigned state=monitor?s.preview:s.strobeHold;
+  if((!monitor && !SEGMENT.check3) || !seconds || b.kind!=2 || gap>300u || !s.awake ||
+     (!live && (!state || s.fullAge>=180u))) {
     clearStrobe61(s);return;
   }
-  if(!s.strobeHold && gap>100u) {clearStrobe61(s);return;}
-  if(!gap && !s.strobeHold)return;
+  if(!state && gap>100u) {clearStrobe61(s);return;}
+  if(!gap && !state)return;
   const uint32_t now=s.last;
-  if(s.strobeHold==1u) {
-    // Stay locked while the same riser is climbing. A new wash must
-    // be measured after the cooldown. No timer can create a trigger.
+  if(state==1u) {
     if(shower)SEGENV.step=now;
     else if(now-SEGENV.step>=1500u && (!s.riser.now || s.riser.now<85u))clearStrobe61(s);
     return;
   }
-  if(!s.strobeHold) {
-    if(!shower && !wash61(b,gap))return;
-    s.strobeHold=seconds;
+  if(!state) {
+    if(!shower && (!wash61(b,gap) || !noiseConfirmed62(s)))return;
+    if(monitor)s.preview=2u;
+    else s.strobeHold=seconds;
+    state=seconds;
     SEGENV.step=now;SEGENV.aux0=SEGENV.aux1=0;
   }
-  const unsigned duration=1000u*s.strobeHold;
+  const unsigned duration=1000u*state;
   const uint32_t age=now-SEGENV.step;
   if(age>=duration) {
-    s.strobeHold=1u;SEGENV.step=now;return;
+    if(monitor)s.preview=1u;
+    else s.strobeHold=1u;
+    SEGENV.step=now;return;
   }
+  if(monitor)return;
   // 6, 8, 11 or 13 distinct pulses. First starts at the trigger, last
   // ends at the selected boundary. No catch-up flashes after missed frames.
   static constexpr uint8_t spaces[4]={5,7,10,12};
@@ -2549,16 +2755,27 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   s.visible=s.glowLevel*ceiling;
   s.returnGlow=track(s.returnGlow,0.f,dt,4.4f,4.4f);
   const bool live=full && stable;
+  if(gap>=s.memoryMs) {
+    if(s.tentative && s.memoryMs) {s.samples=0; s.confidence=0.f;}
+    s.memoryMs=0; s.tentative=false; s.bridge=0;
+  }
+  else s.memoryMs=uint16_t(s.memoryMs-gap);
+  tune62(s,b,gap,stable,live);
   s.chordAge=cueAge(s.chordAge,gap);
   s.sparkAge=cueAge(s.sparkAge,gap);
   s.snapAge=cueAge(s.snapAge,gap);
-  const bool shower=risingNoise(s.riser,b,gap,live);
+  const bool wide=risingNoise(s.riser,b,gap,live);
+  const bool rise62=sparse62(s,b,gap,live);
+  const bool shower=rise62 || (wide && noiseConfirmed62(s));
   voiceCue(s,input,dt,stable,full,soft);
   const auto* oldBin=s.binHistory;
   const float priorPunch=stable ? oldBin[2]/255.f : b.punch;
   const float priorClap=stable ? (.28f*oldBin[10]+.38f*oldBin[11]+.34f*oldBin[12])/255.f : b.crack;
   const float priorAir=stable ? (.35f*oldBin[13]+.65f*oldBin[14])/255.f : b.air;
+  const float previousAir=oldBin[15]/255.f;
   const float prevSub=s.binHistory[0]/255.f;
+  const float beforeLow=!stable?b.low:b.kind==2 ?
+      (.53f*oldBin[1]+.47f*oldBin[2])/255.f : float(s.previousVolume);
   const float prevLowMid=s.binHistory[3]/255.f;
   const Details detail=analyseBins(s,b,live);
 
@@ -2568,13 +2785,13 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
     s.support=s.depth=s.foundation=s.emphasis=0.f;
     s.impactMean=s.zoomPeak=s.zoom=s.clapEdge=0.f;
     s.hasMusic=s.mixReady=s.turnReady=false;
-    s.valley=s.floorLevel=s.previous=b.low;
+    s.valley=s.floorLevel=b.low;
     s.armed=false; s.peak=b.peak; s.mid=b.body; s.treble=b.air; s.presence=b.crack;
   }
   s.inputKind=b.kind;
   float level=gate+s.floorLevel*(1.55f-.52f*sens);
   if(b.low<level*.85f) s.armed=true;
-  const float rise=b.low-s.previous;
+  const float rise=b.low-beforeLow;
   // Detect upward motion out of the recent trough even when the audio
   // processor has compressed a kick into a nearly continuous bass line.
   const float swing=b.low-s.valley;
@@ -2898,11 +3115,58 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
       (clippedVoice || (bodyWeak && !rooted &&
       (formantNow>.18f*b.punch || (s.phrase>53u && b.bodyLow>.62f*b.low)) &&
       (b.bins[4]>.49f*b.bins[2] || b.sub<.245f*b.punch || subUp<.086f)));
+  // 6.2 | A compressed low end often has little headroom in bins 1/2.
+  // Accept an independent new sub attack only over a known groove, with
+  // a second rising bin or demonstrable clipping of both neighbours.
+  // No prediction emits a cue and no timer can create a wave.
+  const bool groove=s.seen && s.memoryMs && s.period>=312.f && s.period<632.f;
+  const float fromAnchor=groove?float(now-s.anchorMs)/s.period:0.f;
+  const float gridError=fromAnchor>.5f && fromAnchor<3.36f ?
+       fabsf(fromAnchor-float(unsigned(fromAnchor+.5f))) : 1.f;
+  const bool inBreak=groove && s.bridge && s.lowBed>.37f;
+  const bool clippedLead=inBreak && u1>.94f && b.punch>.92f && b.sub>.84f &&
+            subUp>.115f && b.top<.49f && root>s.lowBed+.043f;
+  const bool slot=groove && ratio>.683f && (inBreak ? gridError<(clippedLead?.302f:.188f) :
+          (ratio>.892f && error<.139f)) && s.strokeAge>=142u;
+  const bool bed=s.lowBed>.31f && b.low>.25f && b.sub>.17f && u1>.21f &&
+          root>.825f*s.lowBed && b.sub>.35f*b.bodyLow && b.sub>.37f*b.punch;
+  const bool headroom=u1>.92f && b.punch>.88f;
+  const float lowEdge=subUp*trim62(s,0), bodyEdge=bassUp*trim62(s,1);
+  const float tipEdge=edgeUp*trim62(s,2);
+  const bool impulse=(lowEdge>.048f+.64f*gate && bodyEdge>.018f+.25f*gate &&
+                     (tipEdge>.025f || bodyEdge>.054f || b.punch>.85f) && delta>.042f) ||
+                      (headroom && subUp>.068f+.49f*gate && delta>.015f && b.sub>.52f);
+  const bool saturated=headroom && b.sub>.57f && s.lowBed>.45f &&
+                  subUp>.043f+.40f*gate && b.sub>.65f*s.lowBed && delta>.007f;
+  const bool simultaneous=inBreak && gridError<.139f && root>.53f && b.low>.57f &&
+          (detail.voice>.21f || detail.melody>.26f || detail.clap>.18f) &&
+          (delta>.028f || (headroom && subUp>.045f) ||
+           (u1>.77f && punchRise>.08f && bodyEdge>.022f));
+  const bool rescued=spectrumLive && slot && bed && (impulse || saturated || simultaneous) && !pitched && !swelling &&
+          b.crack<1.38f*root && (b.body<1.04f*root || subUp>.12f) &&
+          (climb>.038f || subUp>.14f || root>s.lowBed+.035f || saturated || simultaneous);
+  // A treble click on a held bass between two beats is not a new kick.
+  // Keep the glint. Never suppress a fresh impact after an actual trough.
+  const bool offGridHat=groove && spectrumLive && s.lowBed>.42f &&
+         ratio>.33f && ratio<1.80f && (inBreak?gridError>.265f:error>.29f) && s.strokeAge>=140u &&
+         b.top>.57f && b.top>b.vocal*1.15f && b.top>b.crack*1.10f &&
+         (detail.hiss>.13f || s.sheen>.10f) && subUp<.33f &&
+         root<s.lowBed*1.42f && s.strokeFloor>54u;
+
+  // Retain genuine doubles with a deep valley, including syncopations.
+  // Mask a weak off-beat bass crest immediately following a breakdown
+  // only when the high end leads and the low end has stayed full.
+  const bool hatTail=(previousAir>.54f || s.sheen>.39f) && subUp<.139f && delta<.145f;
+  const bool overtone=(b.top>.43f && b.top>b.crack && b.top>.78f*b.vocal) || hatTail;
+  const bool overhang=inBreak && fromAnchor>.30f && fromAnchor<2.8f &&
+      gridError>.207f && overtone && !clippedLead &&
+      s.strokeFloor>39u && s.strokeAge>=125u && subUp<.375f &&
+      (root<1.70f*s.lowBed || hatTail) && (b.low>.29f || delta<.12f);
   const bool kicked=live && SEGMENT.intensity && !vocalSpill && now-s.lastHit>=guard &&
-                    !sameStroke &&
-                    (drum || subDrum || frontDrum || restart || (!rumble && !pitched && accept));
-  const bool followUp=!kicked && newStroke && !vocalSpill;
-  s.peak=b.peak; s.previous=b.low;
+                    (!sameStroke || rescued) && !offGridHat && !overhang &&
+                    (rescued || drum || subDrum || frontDrum || restart || (!rumble && !pitched && accept));
+  const bool followUp=!kicked && newStroke && !vocalSpill && !offGridHat && !overhang;
+  s.peak=b.peak; s.previousVolume=b.kind==1?b.low:0.f;
   s.floorLevel=track(s.floorLevel,b.low,dt,2.4f,2.4f);
   s.hit=track(s.hit,0.f,dt,10.f,9.f);
   s.chord=track(s.chord,0.f,dt,5.f,4.7f);
@@ -2938,7 +3202,10 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   s.bass=track(s.bass,b.sub,dt,19.f,6.f);
   s.mid=track(s.mid,b.body,dt,11.f,6.f);
   s.treble=track(s.treble,b.air,dt,20.f,9.f);
-  s.weight=track(s.weight,b.bodyLow,dt,12.f,5.1f);
+  // The two lower mids influence colour only here. Preserve the raw bed
+  // for low-end rejection and the diagnostic spectrum.
+  const float colourBody=(b.bins[3]*trim62(s,3)+b.bins[4]*trim62(s,4))*(1.f/510.f);
+  s.weight=track(s.weight,live ? sat(colourBody) : b.bodyLow,dt,12.f,5.1f);
   s.lead=track(s.lead,sat(b.vocal+.35f*detail.voice),dt,15.f,6.4f);
   s.sheen=track(s.sheen,sat(b.top*(1.f+.35f*detail.hiss)),dt,8.5f,3.8f);
   const float voxSpeed=2.46f*s.lead+3.16f*s.phrase*(1.f/255.f);
@@ -2957,7 +3224,26 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   if(kicked) {
     // The first kick after a break brightens the contours.
     if(s.waitingDrop) { s.returnGlow=s.zoomPeak; s.waitingDrop=false; }
+    // Give a measured bass re-entry time to confirm the saved period.
+    // Repeated unconfirmed pulses must not keep an old estimate forever.
+    const bool entry=s.memoryMs && (returning || now-s.lastHit>1100u || s.music.stage.risingMs);
+    if(entry && returning && s.period<635.f && s.memoryMs<5700u &&
+       (!s.bridge || s.bridge<15u || !s.tentative)) s.memoryMs=5700u;
+    if(entry) s.bridge=15;
+    else if(s.bridge)--s.bridge;
+    const bool clearEntry=root>.45f && subUp>.17f && bassUp>.29f && rise>.25f &&
+          (s.lowBed<.40f || root>1.82f*s.lowBed);
+    const bool resetPhase=!s.memoryMs || !s.seen || returning || now-s.lastHit>1100u || clearEntry;
+    const float priorRate=s.period;
     clockHit(s,now);
+    if(resetPhase || !s.bridge || fabsf(priorRate-s.period)>.1f*priorRate ||
+       fromAnchor>3.32f) s.anchorMs=now;
+    else if(gridError<.182f) {
+      // Correct only part of one frame of jitter. Never extrapolate a hit.
+      const unsigned steps=unsigned(fromAnchor+.5f);
+      const uint32_t expected=s.anchorMs+unsigned(steps*priorRate+.5f);
+      s.anchorMs=expected+int32_t(now-expected)/3;
+    }
     s.armed=false; s.hit=1.f;
   }
   if(kicked || followUp) {
@@ -2983,7 +3269,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   }
   direct30(s,b,dt,gap,stable,full||soft,kicked,followUp,snapRise,shower,fromCut,rise,punchRise);
   musicalMotion(s,b,detail,id,dt,kicked,snapRise,returning);
-  // The effect selected in the UI owns the opt-in even when a mix
+  // The selected effect owns the opt-in even when a mix
   // changes scenes. Kicks and double hits remain separate colour cues.
   train61(s,b,id,gap,first,live,shower);
   if(kicked) s.flash=accent ? 1.f : 0.f;
@@ -6806,9 +7092,14 @@ static void meter60(Meter60& m,const Env& s,const Bands& b,float dt,bool live) {
     if(s.repeatHit)m.right=192;
     else {m.left=237; m.right=0;}
   }
-  const bool timed=s.seen && s.samples>=2 && s.confidence>=.28f && s.last-s.lastHit<1900u;
-  const unsigned bpm=timed?unsigned(limit30(int(tempoBPM(s)+.5f),0,999)):0u;
-  const Tint30 type={62,124,159}, number=timed?Tint30{183,244,227}:Tint30{57,72,100};
+  // White is a current measurement. Amber is the last reliable estimate.
+  // A held number never creates an attack or a strobe pulse.
+  const bool fresh=s.seen && s.samples>=2 && !s.tentative && s.confidence>=.28f &&
+                   s.last-s.lastHit<1900u && (!s.memoryMs || float(s.last-s.lastHit)<1.70f*s.period);
+  const bool timed=fresh || (s.awake && s.memoryMs);
+  const unsigned bpm=timed?unsigned(limit30(int(60000.f/s.period+.5f),0,999)):0u;
+  const Tint30 type={62,124,159}, number=fresh?Tint30{183,244,227}:
+                               timed?Tint30{213,113,11}:Tint30{57,72,100};
   glyph60(p,1,11,type);glyph60(p,5,12,type);glyph60(p,9,13,type);
   if(bpm>=100 || !timed)glyph60(p,17,timed?bpm/100u:10u,number);
   glyph60(p,21,timed?(bpm/10u)%10u:10u,number);
@@ -6831,6 +7122,13 @@ static void meter60(Meter60& m,const Env& s,const Bands& b,float dt,bool live) {
   const Tint30 ready=m.status==3?Tint30{17,233,134}:m.status==2?Tint30{146,72,253}:
                      m.status==1?Tint30{116,72,28}:Tint30{54,14,9};
   for(int x=0;x<30;x++)add30(p,x,11,ready);
+  // A continuous strip in two unused rows. No strobe in soundcheck.
+  // A short amber bar shows evidence; a full white strip confirms the cue.
+  const bool confirmed=s.preview==2u;
+  const unsigned hint=s.wash.progress>s.riser.proof ? s.wash.progress:s.riser.proof;
+  const int width=confirmed?30:(s.preview || !live?0:limit30(5*int(hint),0,25));
+  for(int x=0;x<width;x++)for(int y=12;y<=13;y++)
+    add30(p,x,y,confirmed?Tint30{188,208,225}:Tint30{185,81,12});
   for(unsigned j=0;j<16;j++) {
     float q=b.bins[j]*(1.f/255.f);
     m.bar[j]=highOf(q,m.bar[j]*(1.f-sat(9.f*dt)));
