@@ -2,7 +2,9 @@
 # Umieść ten jeden plik w .github/workflows/ck-rytm80.yml na gałęzi main.
 # Wiersze #| zawierają źródła C++ spakowane przez zlib i zakodowane w Base64.
 # Krok Pythona odtwarza je i sprawdza ich sumy SHA-256 przed kompilacją.
-# Plik 7.7 może zostać w repozytorium. Zmiany dotyczą tylko kopii roboczej.
+# Kompilacja dotyczy tylko kopii roboczej i pozostawia obie partycje OTA bez zmian.
+# Pomija wejście przewodowe DMX/RDM. Jeśli zabraknie miejsca, pomija też
+# Alexę i Hue Sync, w ostatniej próbie również MQTT. Wynik pojawi się w Summary.
 # W Actions otwórz „C.K 8.0 - Choreografia”. Po udanej kompilacji pobierz
 # z Artifacts plik WLED-CK-8.0-ESP32-Ethernet.bin. Aktualizacja OTA jest ręczna.
 # Przed OTA zachowaj działający BIN, konfigurację i presety.
@@ -25,6 +27,7 @@
 # Wzorce opisują dźwięk i światło. Panel nie nagrywa próbek ani nie zapisuje
 # ich na dysku. Poprzedni układ pozostaje dostępny przy braku pamięci.
 name: C.K 8.0 - Choreografia
+run-name: C.K 8.0 — poprawka rozmiaru OTA
 "on":
   workflow_dispatch:
   push:
@@ -241,23 +244,138 @@ jobs:
           pio --version
           npm ci
           npm run build --if-present
-      - name: Zbuduj WLED dla esp32_eth
-        run: pio run -e esp32_eth
+      - name: Zbuduj C.K 8.0 dla esp32_eth i sprawdź rozmiar OTA
+        shell: python
+        run: |
+          """C.K 8.0. Use the existing OTA slots. Never resize or bypass PlatformIO checks."""
+          from pathlib import Path
+          import csv,os,re,subprocess
+          report=Path("CK-raport.txt")
+          summary=os.environ.get("GITHUB_STEP_SUMMARY")
+          def note(s):
+              print(s,flush=True)
+              with report.open("a",encoding="utf-8") as f: print(s,file=f)
+          def show(s):
+              if summary:
+                  with open(summary,"a",encoding="utf-8") as f: print(s+"\n",file=f)
+          def stop(reason):
+              note("STOP - "+reason)
+              show("**"+reason+"** Szczegóły w pliku CK-raport.txt w sekcji Artifacts.")
+              print("::error::"+reason,flush=True)
+              raise SystemExit(1)
+          def require(cond,reason):
+              if not cond: stop(reason)
+
+          def configure(text,disabled):
+              # Same build_unflags and lib_ignore pattern as WLED for ESP32-C6.
+              # Only change esp32_eth in this disposable checkout.
+              hit=list(re.finditer(r"(?ms)^\[env:esp32_eth\][^\n]*\n.*?(?=^\[|\Z)",text))
+              require(len(hit)==1,"Nieznany profil esp32_eth.")
+              part=hit[0][0]
+              require("WLED_USE_ETHERNET" in part and "audioreactive_v1" in part and "user_fx" in part,
+                      "Brak wymaganych modułów dla ESP32 Ethernet.")
+              require("board_build.partitions = ${esp32.default_partitions}" in part and
+                      re.search(r"(?m)^default_partitions[ \t]*=[ \t]*tools/WLED_ESP32_4MB_1MB_FS\.csv[ \t]*(?:;.*)?$",text),
+                      "Inna konfiguracja partycji. Sprawdź profil esp32_eth.")
+              def add_option(key,values):
+                  nonlocal part
+                  rows=list(re.finditer(r"(?m)^"+key+r"[ \t]*=[^\n]*",part))
+                  require(len(rows)==1,"Niejednoznaczna opcja "+key)
+                  pos=rows[0].end()
+                  part=part[:pos]+"".join("\n              "+s for s in values)+part[pos:]
+              add_option("build_unflags",["-D WLED_ENABLE_DMX_INPUT"])
+              add_option("lib_ignore",["esp_dmx"])
+              if disabled: add_option("build_flags",["-D WLED_DISABLE_"+name for name in disabled])
+              return text[:hit[0].start()]+part+text[hit[0].end():]
+
+          def run_build():
+              proc=subprocess.Popen(["pio","run","-e","esp32_eth"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                                    encoding="utf-8",errors="replace",bufsize=1)
+              clues=[]
+              stats=[]
+              tail=[]
+              size_error=False
+              for line in proc.stdout:
+                  print(line,end="",flush=True)
+                  s=re.sub(r"\x1b\[[0-9;]*[a-zA-Z]","",line).strip()
+                  if not s: continue
+                  if re.search(r"program size\s*\(\d+ bytes\) is greater than maximum allowed\s*\(\d+ bytes\)",s,re.I):
+                      size_error=True
+                  if re.match(r"^(?:RAM:|Flash:|Total image size:|INFO: Code from usermod libraries)",s): stats.append(s[:300])
+                  if re.search(r"(?:fatal error:|\berror:|undefined reference|overflowed by|\*\*\* \[|^.*Exception:)",s,re.I):
+                      clues.append(s[:400])
+                  tail=(tail+[s[:320]])[-12:]
+              rc=proc.wait()
+              for s in stats: note("  "+s)
+              if rc:
+                  # Keep the first meaningful diagnostics, never the environment or full log.
+                  with report.open("a",encoding="utf-8") as f:
+                      for s in (clues[:10] or tail):
+                          s=re.sub(r"(?i)\b(?:https?://|git\+https?://)\S+","[URL]",s)
+                          print("  "+s,file=f)
+              return rc,size_error
+
+          def main():
+              ini=Path("platformio.ini")
+              orig=ini.read_text(encoding="utf-8-sig")
+              csv_path=Path("tools/WLED_ESP32_4MB_1MB_FS.csv")
+              require(csv_path.is_file(),"Nie znaleziono tabeli partycji WLED 4 MB.")
+              slots={}
+              for row in csv.reader(csv_path.read_text(encoding="utf-8-sig").splitlines(),skipinitialspace=True):
+                  if len(row)>=5 and row[1].strip()=="app":
+                      slots[row[2].strip()]=(int(row[3],0),int(row[4],0))
+              require(slots=={"ota_0":(0x10000,0x180000),"ota_1":(0x190000,0x180000)},
+                      "Zmieniony układ partycji. Nie generuję aktualizacji.")
+              limit=0x180000
+              fw=Path(".pio/build/esp32_eth/firmware.bin")
+              show("### C.K 8.0 • ESP32 Ethernet • miejsce na program")
+              note(f"Każda z dwóch partycji OTA ma {limit} B.")
+              variants=[
+                  ((), "fizyczne wejście DMX/RDM"),
+                  (("ALEXA","HUESYNC"), "fizyczne wejście DMX/RDM, Alexa, Hue Sync"),
+                  (("ALEXA","HUESYNC","MQTT"), "fizyczne wejście DMX/RDM, Alexa, Hue Sync, MQTT"),
+              ]
+              for attempt,(disabled,missing) in enumerate(variants,1):
+                  note(f"Próba {attempt}. Pominięto {missing}.")
+                  ini.write_text(configure(orig,disabled),encoding="utf-8")
+                  # PlatformIO rebuilds on a flag change. Ignore output from earlier attempts.
+                  fw.unlink(missing_ok=True)
+                  rc,overflow=run_build()
+                  if rc and not overflow:
+                      stop("Kompilacja zatrzymana z przyczyny innej niż rozmiar programu.")
+                  if not rc:
+                      require(fw.is_file(),"Brak firmware.bin po zakończeniu kompilacji.")
+                      size=fw.stat().st_size
+                      if size<=limit:
+                          note(f"Gotowy obraz ma {size} B. Zapas OTA wynosi {limit-size} B.")
+                          show(f"**Pominięto** {missing}.\n\nRozmiar aplikacji **{size} B** z {limit} B. Pozostało **{limit-size} B**.")
+                          return
+                  note("Obraz przekroczył rozmiar partycji OTA.")
+              stop("Żaden z wariantów nie mieści się w istniejącej partycji OTA.")
+
+          try:
+              main()
+          except (OSError,ValueError,csv.Error) as exc:
+              stop("Błąd konfiguracji lub narzędzi kompilacji. "+type(exc).__name__)
       - name: Sprawdź obraz OTA i obecność silnika C.K
         shell: python
         run: |
           from pathlib import Path
-          import hashlib,os
+          import hashlib,os,sys
+          def failure(msg):
+              with open("CK-raport.txt","a",encoding="utf-8") as report: print("STOP - "+msg,file=report)
+              print("::error::"+msg)
+              sys.exit(1)
           f=Path(".pio/build/esp32_eth/firmware.bin")
-          if not f.is_file():
-              files=[p for p in Path("build_output/firmware").glob("*.bin") if p.stem.lower().endswith(("esp32_ethernet","esp32_eth"))]
-              if len(files)!=1:raise SystemExit("Brak jednoznacznego obrazu OTA ESP32 Ethernet.")
-              f=files[0]
+          if not f.is_file():failure("Brak jednoznacznego obrazu OTA ESP32 Ethernet.")
           b=f.read_bytes()
+          if len(b)>0x180000:failure("Obraz przekracza rozmiar partycji OTA.")
           if len(b)<400000 or b[:1]!=b"\xe9" or b[12:14]!=b"\x00\x00" or b[32:36]!=bytes.fromhex("3254cdab"):
-              raise SystemExit("Zły format obrazu aplikacji ESP32.")
+              failure("Zły format obrazu aplikacji ESP32.")
           for token in [b"ESP32_Ethernet",b"AudioReactive",b"CK80:MIC64:HARMONY",b"C.K Widmo 64@",b"C.K Hipnoza@",b"Strobo 2x2 60%+", "C.K Płaszczka@".encode("utf-8"),b"C.K Wielki Wybuch@",b"C.K Realizator@"]:
-              if token not in b:raise SystemExit("Brak składnika w obrazie - "+token.decode())
+              if token not in b:failure("Brak składnika w obrazie - "+token.decode())
+          for title in ['C.K Sześcian 4D', 'C.K Neonowa mandala', 'C.K Kręgi bez końca', 'C.K Cyfrowy lotos', 'C.K Lustrzana plazma', 'C.K Głośnik techno', 'C.K Wstęgi rytmu', 'C.K Hipnoza', 'C.K Burza magnetyczna', 'C.K Kula disco', 'C.K Zorza polarna', 'C.K Muzyka maluje', 'C.K Muzyka tworzy życie', 'C.K Zaćmienie', 'C.K Realizator', 'C.K Cząsteczki', 'C.K Piasek Chladniego', 'C.K Fala światła', 'C.K Próba dźwięku', 'C.K Wielki Wybuch', 'C.K Widmo 64', 'C.K Płaszczka']:
+              if (title+"@").encode("utf-8") not in b:failure("Brak efektu w obrazie - "+title)
           digest=hashlib.sha256(b).hexdigest()
           out=Path("ck-ota")
           out.mkdir(exist_ok=True)
@@ -268,7 +386,7 @@ jobs:
           with open("CK-raport.txt","a",encoding="utf-8") as report: print(note,file=report)
           if os.environ.get("GITHUB_STEP_SUMMARY"):
               with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as summary:
-                  print("### C.K 8.0 • Choreografia\n\nW sekcji **Artifacts** pobierz **"+name+"**. Zachowaj kopię ustawień, presetów i działającego pliku BIN przed aktualizacją OTA.\n\nPo aktualizacji otwórz **C.K Widmo 64**. Niebieskie 8.0 potwierdza wersję, zielone 64 oznacza lokalną analizę FFT.\n\n### C.K Realizator\n\nWybierz dotychczasowy efekt na całym panelu 30 × 30. Zostaw czułość mikrofonu i stopy jak poprzednio. Na początek przy balladach wyłącz **Błysk** i **Odwrócony beat**, ustaw **Strobo** na 0 i włącz **Zmianę kierunku**.\n\n### C.K Próba dźwięku\n\nLitera u góry to oszacowana tonacja. Złota oznacza dur, fioletowa moll, kropka u góry po prawej oznacza krzyżyk. Po potwierdzonej zmianie tonacji pod literą pojawia się turkusowa para punktów. Mały prostokąt niżej oznacza wykrycie trójdźwięku. Gdy brakuje pewnego odczytu, litera znika, a efekty nadal reagują na rytm i melodię.\n\nSHA256 "+digest,file=summary)
+                  print("### C.K 8.0 • Choreografia\n\nSprawdzono oznaczenia silnika 8.0 i 22 efektów.\n\nW sekcji **Artifacts** pobierz **"+name+"**. Zachowaj kopię ustawień, presetów i działającego pliku BIN przed aktualizacją OTA.\n\nPo aktualizacji otwórz **C.K Widmo 64**. Niebieskie 8.0 potwierdza wersję, zielone 64 oznacza lokalną analizę FFT.\n\n### C.K Realizator\n\nWybierz dotychczasowy efekt na całym panelu 30 × 30. Zostaw czułość mikrofonu i stopy jak poprzednio. Na początek przy balladach wyłącz **Błysk** i **Odwrócony beat**, ustaw **Strobo** na 0 i włącz **Zmianę kierunku**.\n\n### C.K Próba dźwięku\n\nLitera u góry to oszacowana tonacja. Złota oznacza dur, fioletowa moll, kropka u góry po prawej oznacza krzyżyk. Po potwierdzonej zmianie tonacji pod literą pojawia się turkusowa para punktów. Mały prostokąt niżej oznacza wykrycie trójdźwięku. Gdy brakuje pewnego odczytu, litera znika, a efekty nadal reagują na rytm i melodię.\n\nSHA256 "+digest,file=summary)
       - name: Udostępnij plik BIN na telefon
         uses: actions/upload-artifact@v7
         with:
