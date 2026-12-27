@@ -1615,7 +1615,7 @@ static const char _data_FX_MODE_2D_JACKOLANTERN[] PROGMEM = "Jack-o-Lantern@Mout
 
 
 
-// Infinity30 | 6.2 PL. All twenty effects share one music engine.
+// Infinity30 | 6.3 PL. All twenty effects share one music engine.
 // Only the opt-in riser strobe runs a timed sequence after a musical trigger.
 // The FFT is read once per frame. Missing sound never generates artificial kicks.
 namespace Infinity30 {
@@ -1663,6 +1663,20 @@ struct Expression {
 struct Riser {
   uint8_t now, bed, span, base, proof, mark, high, mean;
 };
+// 6.3. All pitch evidence belongs to this segment. Indices 1..12 mean
+// major from C to B, 13..24 minor, zero means insufficient evidence.
+struct Harmony63 {
+  uint8_t nearPC[12], longPC[12];
+  uint16_t clock, missing, dwell, holding, elapsed;
+  uint16_t keyWait, chordWait, keyAge, chordAge;
+  uint8_t trying, note, count, pending, choice, proposal, triad, added;
+  int8_t delta;
+  float lift, glow, strength;
+  uint8_t tones[6];
+  uint8_t events[10], eventHead;
+};
+static_assert(sizeof(Harmony63)<=84,"C.K harmony memory");
+
 struct Env {
   Expression music;
   uint32_t lastAudio, last, lastHit;
@@ -1684,7 +1698,7 @@ struct Env {
   uint32_t anchorMs;
   // Transient deltas come from the preceding per-band snapshot.
   float noise, glowLevel;
-  // 5.9: independent quiet meter, still 320 bytes in total.
+  // Independent quiet meter.
   uint8_t micQ3, spread;
   uint8_t toneMask, volumeHold;
   uint16_t fullAge;
@@ -1699,7 +1713,7 @@ struct Env {
   uint8_t bandPeak[16];
   Wash62 wash;
   bool hasMusic:1, mixReady:1, turnReady:1, quick:1, tandem:1, warmFront:1, repeatHit:1, cutReady:1;
-  // Keep the 320-byte budget, including the 16 references and wash history.
+  // The original rhythm and wash state stays self-contained.
   uint8_t active:5, samples:3;
   uint8_t origin:5, inputKind:2, softOpen:1;
   uint8_t binHistory[16];
@@ -1707,8 +1721,9 @@ struct Env {
   uint16_t strobeHold:3, preview:2, tentative:1, bridge:4, tipPeak:6; // 0 idle, 1 locked, 2..5 seconds latched. Attack bands 0..63.
   uint16_t strokeAge:10, tipMin:6;   // 0..1000 ms, 0..63 in the same bands
   float bottom; // short trough of the lowest two FFT bands
+  Harmony63 harmony;
 };
-static_assert(sizeof(Env)<=320,"C.K 6.2 per-segment RAM");
+static_assert(sizeof(Env)<=404,"C.K 6.3 per-segment RAM");
 static inline __attribute__((always_inline)) float sat(float x) { return x < 0.f ? 0.f : (x>1.f ? 1.f : x); }
 static inline __attribute__((always_inline)) float smooth(float x) { x=sat(x); return x*x*(3.f-2.f*x); }
 static inline float wrap(float x,float period) {
@@ -1729,18 +1744,27 @@ struct Bands {
   bool peak;
   float bodyLow, vocal, top, punch;
   uint8_t bins[16];
+  float hz; // Optional WLED FFT_MajorPeak in Hz, zero when unavailable.
   float volume; // Independent smoothed level in WLED units, 0..255.
 };
+// Do not assume auxiliary FFT arrays exist. Only read the standard
+// peak slot if a module supplies it. Unknown layouts keep the GEQ path.
+template<class U> static inline auto slots63(const U* m,int) -> decltype(unsigned(m->u_size)) {
+  return unsigned(m->u_size);
+}
+template<class U> static inline unsigned slots63(const U*,long) {return 4u;}
 static Bands listen() {
   um_data_t *ar=nullptr;
   Bands b{};
   if(!UsermodManager::getUMData(&ar,USERMOD_ID_AUDIOREACTIVE) || !ar || !ar->u_data) return b;
+  const unsigned slots=slots63(ar,0);
+  if(slots==0u)return b;
   if(ar->u_data[0]) {
     const float v=*reinterpret_cast<const float*>(ar->u_data[0]);
     if(v>0.f && v<=255.f) b.volume=v;
     else if(v>255.f && v<1.e6f) b.volume=255.f;
   }
-  if(ar->u_data[2]) {
+  if(slots>2u && ar->u_data[2]) {
     const uint8_t *f=reinterpret_cast<const uint8_t*>(ar->u_data[2]);
     // Snapshot the current spectrum once for both the envelopes and attacks.
     for(int n=0;n<16;n++) b.bins[n]=f[n];
@@ -1762,7 +1786,11 @@ static Bands listen() {
     b.sub=b.low;
     b.kind=1;
   }
-  if(ar->u_data[3]) b.peak=*reinterpret_cast<const uint8_t*>(ar->u_data[3])!=0;
+  if(slots>4u && b.kind==2 && ar->u_data[4]) {
+    const float h=*reinterpret_cast<const float*>(ar->u_data[4]);
+    if(h>=144.f && h<=1780.f)b.hz=h;
+  }
+  if(slots>3u && ar->u_data[3]) b.peak=*reinterpret_cast<const uint8_t*>(ar->u_data[3])!=0;
   return b;
 }
 // Keep the 16 raw GEQ histories separate. Positive changes in one bin must
@@ -2685,6 +2713,212 @@ static inline float level60(const Bands& b) {
   levelNow=fmaxf(levelNow,fmaxf(fmaxf(.85f*b.vocal,.76f*b.crack),fmaxf(.67f*b.air,.57f*b.top)));
   return levelNow;
 }
+// A pitch-class profile from stable peaks rather than the 16 wide GEQ
+// bands. The short window estimates arpeggiated triads. The longer one
+// also needs independent scale degrees and a clear winner among 24 keys.
+// There is only one dominant frequency at a time. Never interpret a bass
+// pulse, a static tone or a featureless spectrum as a change of key.
+static uint8_t fit63(const uint8_t* v,bool wide) {
+  unsigned sum=0,top=0,distinct=0;
+  for(unsigned j=0;j<12;j++){sum+=v[j]; if(v[j]>top)top=v[j];}
+  if(top<(wide?21u:9u) || sum<(wide?104u:32u))return 0;
+  for(unsigned j=0;j<12;j++) if(v[j]>=6 && unsigned(v[j])*6u>=top)++distinct;
+  if(distinct<(wide?4u:3u) || distinct>(wide?8u:6u))return 0;
+  static const int8_t profile[2][12]={
+    {11,-5,2,-6,7,3,-5,8,-5,2,-4,2},
+    {11,-5,2,7,-6,3,-5,8,2,-4,2,-2}
+  };
+  int best=-30000,second=-30000;
+  uint8_t win=0;
+  for(unsigned i=0;i<24;i++) {
+    const unsigned root=i%12, minor=i/12;
+    const int r=v[root], t=v[(root+4-minor)%12], f=v[(root+7)%12];
+    const int support=r+t+f;
+    int score=0;
+    if(wide) {
+      for(unsigned j=0;j<12;j++)score+=profile[minor][j]*v[(j+root)%12];
+    } else score=support*10;
+    if(score>best) {
+      second=best;best=score;
+      const int least=r<t?(r<f?r:f):(t<f?t:f);
+      const bool match=least>=5 && unsigned(least*6)>=top &&
+          (wide ? (unsigned(r*2)>=top && unsigned(support*100)>=sum*46u)
+                : (unsigned(support*100)>=sum*73u));
+      win=match?uint8_t(i+1u):0u;
+    } else if(score>second)second=score;
+  }
+  if(best*10 < int(sum)*(wide?39:73))return 0;
+  if((best-second)*100<int(sum)*(wide?36:78))return 0;
+  return win;
+}
+static inline uint16_t time63(unsigned a,unsigned b) {
+  return uint16_t(a+b<30000u?a+b:30000u);
+}
+static inline void confirm63(uint8_t hint,unsigned dt,bool wide,
+       uint8_t& proposed,uint8_t& locked,uint16_t& pending,uint16_t& age) {
+  age=time63(age,dt);
+  if(!hint || hint!=proposed)pending=0;
+  proposed=hint;
+  if(hint) {
+    pending=time63(pending,dt);
+    if(locked==hint || pending>=(wide?(locked?1180u:760u):205u)) {
+      locked=hint; age=0;
+    }
+  }
+  if(age>(wide?3850u:950u))locked=0;
+}
+static inline unsigned peakNote63(const Bands& b) {
+  // Avoid log(0), bad sync packets, kick fundamentals, and high noise.
+  if(!(b.hz>=144.f && b.hz<=1780.f))return 0;
+  unsigned top=0,sum=0;
+  for(unsigned j=2;j<=11;j++){
+    const unsigned v=b.bins[j];
+    sum+=v;
+    if(v>top)top=v;
+  }
+  if(top<5u || top*9u<=sum || 9u*top<b.bins[13]+b.bins[14]+b.bins[15])return 0;
+  if(8u*top<b.bins[0]+b.bins[1])return 0;
+  const float pos=69.f+17.31234049f*logf(b.hz*(1.f/440.f));
+  const int nearest=int(pos+.5f);
+  if(fabsf(pos-nearest)>.466f)return 0;
+  return unsigned(nearest);
+}
+// A pair of independently moving inks. Change the accent first as notes
+// outline a chord, then the whole wash when the longer context agrees.
+static void tint63(Harmony63& h,float dt) {
+  const unsigned form=h.choice?h.choice:h.triad;
+  const unsigned tint=h.triad?h.triad:form;
+  const float aim=h.choice?1.f:(h.triad?.46f:0.f);
+  const bool cold=form>12u;
+  // Neighbouring semitones take noticeably
+  // different colours even when the new key retains the same mode.
+  static const uint8_t colors[2][6][6]={
+    {{255,135,10,  18,251,197},{255, 75,18,  70,228,255},
+     {  9,201,163,255,190, 24},{247,177,12,  14,196,240},
+     { 14,222,215,255,115, 18},{255, 99,47, 105,255,165}},
+    {{ 79, 10,221,243, 14, 87},{ 12, 34,199,184, 27,255},
+     {133,  7,203,255, 39, 49},{ 30, 11,162,243, 16,142},
+     {179, 11,155, 44, 71,255},{ 46, 10,220,218, 26,235}}
+  };
+  if(form) {
+    const unsigned root=(form-1u)%12u, alt=(tint-1u)%12u;
+    const unsigned a=(root*5u+root/6u)%6u, b=(alt*5u+alt/6u)%6u;
+    for(unsigned j=0;j<6;j++) {
+      int goal=colors[cold][a][j];
+      if(j>=3 && h.triad)goal=(goal+3*int(colors[tint>12u][b][j]))>>2;
+      if(root>=6 && j<3)goal=(3*goal+colors[cold][(a+1)%6][j])>>2;
+      if(h.strength<.004f)h.tones[j]=uint8_t(goal);
+      else {
+        const int change=goal-h.tones[j];
+        const float k=sat(dt*(j<3?1.42f:3.45f));
+        int step=int(float(change)*k);
+        if(!step && change && dt>0.f)step=change>0?1:-1;
+        h.tones[j]=uint8_t(h.tones[j]+step);
+      }
+    }
+  }
+  h.strength=track(h.strength,aim,dt,2.1f,1.9f);
+  if(!form && h.strength<.004f)h.strength=0.f;
+}
+// Track independent arrivals. A sustained synth or an arbitrary spray
+// of pitches must not be enough to repaint a whole room. Allow a
+// raised seventh in minor when the tonic and minor third recur.
+static bool returns63(const Harmony63& h,uint8_t key) {
+  const unsigned form=key-1u, root=form%12u, small=form/12u;
+  unsigned seen=0, repeated=0,n=0,consonant=0,tonic=0,home=0,other=0;
+  const unsigned allowed=small?0xdadu:0xab5u;
+  for(unsigned i=0;i<10;i++)if(h.events[i]){
+    const unsigned j=(h.events[i]+11u-root)%12u;
+    const unsigned bit=1u<<j;
+    repeated|=bit&seen;seen|=bit;
+    ++n;
+    if(bit&allowed)++consonant;
+    if(j==0 || j==4u-small || j==7u)++tonic;
+    if(!j)++home;
+    if(j==3u+small)++other;
+  }
+  const unsigned triad=1u|(1u<<(4u-small))|(1u<<7u);
+  return n>=8 && home>=2 && (seen&triad)==triad && consonant>=n &&
+         tonic*5u>=3u*n && other<2u && (repeated&(triad-1u));
+}
+static void hear63(Harmony63& h,const Bands& b,unsigned gap,bool stable,bool awake,bool live) {
+  if(!stable || !awake || b.kind!=2 || gap>160u) { h=Harmony63{};return; }
+  if(!gap)return;
+  const float dt=.001f*gap;
+  const unsigned got=live ? peakNote63(b):0;
+  if(got!=h.trying || !got) { h.trying=uint8_t(got);h.dwell=0;h.count=0; }
+  else h.dwell=time63(h.dwell,gap);
+  if(got && h.count<255)++h.count;
+  const bool clear=got && h.dwell>=56u && h.count>=3u;
+  bool entry=false;
+  if(clear) {
+    if(got!=h.note || h.missing>=320u){
+      entry=true;
+      const int dx=h.note && h.missing<850u ? int(got)-h.note : 0;
+      // Suppress a sudden octave swap between a fundamental and its overtone.
+      h.delta=int8_t(dx>=12 || dx<=-12?0:(dx>7?7:(dx< -7?-7:dx)));
+      h.note=uint8_t(got);
+      if(h.events[(h.eventHead+9u)%10u]!=(got%12u)+1u){
+        h.events[h.eventHead]=uint8_t(got%12u+1u);
+        h.eventHead=uint8_t((h.eventHead+1u)%10u);
+      }
+      h.holding=0;
+    }
+    h.holding=time63(h.holding,gap);
+    h.missing=0;
+    if(h.holding>=3100u && h.elapsed) {
+      memset(h.events,0,sizeof(h.events));
+      h.elapsed=0;h.eventHead=0;
+    }
+    if(h.holding<=920u) {
+      const unsigned slice=(h.added+gap)/23u;
+      h.added=uint8_t((h.added+gap)%23u);
+      const unsigned inc=slice+(entry?9u:0u);
+      const unsigned i=got%12u;
+      const unsigned a=h.nearPC[i]+inc, d=h.longPC[i]+inc;
+      h.nearPC[i]=uint8_t(a<76u?a:76u);
+      h.longPC[i]=uint8_t(d<153u?d:153u);
+    }
+    if(h.holding<=920u)h.elapsed=time63(h.elapsed,gap);
+  } else {
+    h.missing=time63(h.missing,gap);
+    if(h.missing>=320u)h.holding=0;
+    if(h.missing>850u) {h.delta=0;h.note=0;}
+    if(h.missing>=2300u && h.elapsed) {
+      memset(h.events,0,sizeof(h.events));
+      h.elapsed=0;h.eventHead=0;
+    }
+  }
+  if(h.missing>=6400u) {
+    h=Harmony63{};
+    return;
+  }
+  h.clock+=uint16_t(gap);
+  if(h.clock>=104u) {
+    if(!clear && h.missing>=1050u){memset(h.nearPC,0,sizeof(h.nearPC));}
+    if(h.missing>=3400u){memset(h.longPC,0,sizeof(h.longPC));}
+    const unsigned step=h.clock;h.clock=0;
+    const bool audible=h.missing<240u && h.holding<=1800u;
+    const uint8_t key=audible && h.elapsed>=2030u?fit63(h.longPC,true):0u;
+    const uint8_t chord=audible?fit63(h.nearPC,false):0u;
+    confirm63(key && (key==h.choice || returns63(h,key)) ? key:0,step,true,h.pending,h.choice,h.keyWait,h.keyAge);
+    confirm63(chord,step,false,h.proposal,h.triad,h.chordWait,h.chordAge);
+    for(unsigned j=0;j<12;j++){
+      unsigned q=h.nearPC[j];
+      h.nearPC[j]-=uint8_t((q*step+899u)/1210u);
+      q=h.longPC[j];
+      h.longPC[j]-=uint8_t((q*step+3189u)/3680u);
+    }
+  }
+  const float sweep=h.missing<=155u ? float(h.delta)*.14285714f*(1.f-smooth((h.holding-180.f)*.0019f)) : 0.f;
+  const float soft=h.missing<125u?smooth((h.holding-235.f)*.00145f):0.f;
+  h.lift=track(h.lift,sweep,dt,8.2f,8.2f);
+  h.glow=track(h.glow,soft,dt,3.8f,3.1f);
+  if(fabsf(h.lift)<.003f && sweep==0.f)h.lift=0.f;
+  if(h.glow<.003f && soft==0.f)h.glow=0.f;
+  tint63(h,dt);
+}
+
 static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first) {
   Bands b=input;
   const uint32_t gap=now-s.last;
@@ -3314,6 +3548,7 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
   // Use only measured spectral colours here. Volume alone can give a
   // dim silhouette but conveys no pitch, beat or instrument information.
   expression(s,soft && input.kind==2 ? input : b,detail,dt,stable,kicked,soft?2.45f:1.f);
+  hear63(s.harmony,input,gap,stable,s.awake,full || soft);
   if(id==modeStage) steerRig30(s,dt,directed,kicked,snapRise,followUp);
 }
 // Single-shot motion envelope. The timestamp is reset only by the two
@@ -3321,6 +3556,42 @@ static void advance(Env& s,const Bands& input,uint8_t id,uint32_t now,bool first
 static inline float rollPulse(const Env& s, float ms) {
   if(!s.repeatHit || s.strokeAge>=ms) return 0.f;
   return (.63f+.37f*s.pulse[0].level)*(1.f-smooth(float(s.strokeAge)/ms));
+}
+// Two-colour stage wash. Preserve the darkest RGB component and hot
+// white details. All coefficients are prepared once, never a second
+// readback of the matrix. There is no colour cycle or rhythm generator.
+struct Grade63 {
+  int a[3],b[3],amount,gain;
+  explicit Grade63(const Env& s,float scale=1.f) {
+    const Harmony63& h=s.harmony;
+    amount=int(194.f*scale*h.strength+.5f);
+    gain=int(256.5f+43.f*h.glow+32.f*h.lift);
+    for(int k=0;k<3;++k){a[k]=h.tones[k];b[k]=h.tones[k+3]-a[k];}
+  }
+  inline uint32_t mapRGB(uint32_t c) const {
+    if(!c || (!amount && gain==256))return c;
+    int r=(c>>16)&255u,g=(c>>8)&255u,z=c&255u;
+    if(amount) {
+      const int high=r>g?(r>z?r:z):(g>z?g:z);
+      const int low=r<g?(r<z?r:z):(g<z?g:z);
+      const int ink=(high-low)*amount;
+      // Highlights are coloured by the more recent, short phrase.
+      const int k=high+(g-r)/5;
+      const int t=k<0?0:(k>255?255:k);
+      r=low+(((r-low)*(256-amount)+((ink*(a[0]+b[0]*t/256)+128)/256)+128)>>8);
+      g=low+(((g-low)*(256-amount)+((ink*(a[1]+b[1]*t/256)+128)/256)+128)>>8);
+      z=low+(((z-low)*(256-amount)+((ink*(a[2]+b[2]*t/256)+128)/256)+128)>>8);
+    }
+    r=(r*gain+128)>>8;g=(g*gain+128)>>8;z=(z*gain+128)>>8;
+    return (c&0xff000000u)|(uint32_t(r>255?255:r)<<16)|(uint32_t(g>255?255:g)<<8)|uint32_t(z>255?255:z);
+  }
+};
+
+static inline uint32_t addLight63(uint32_t c,uint32_t d) {
+  const unsigned r=((c>>16)&255u)+((d>>16)&255u);
+  const unsigned g=((c>>8)&255u)+((d>>8)&255u);
+  const unsigned b=(c&255u)+(d&255u);
+  return ((r>255u?255u:r)<<16)|((g>255u?255u:g)<<8)|(b>255u?255u:b);
 }
 struct Ink {
   float r,g,b;
@@ -3819,6 +4090,7 @@ static void cubePose(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h,bool ins
   mesh.facing[0]=smooth((cxView-1.f)*.69f);
   mesh.facing[1]=smooth((cyView-1.f)*.69f);
   mesh.facing[2]=smooth((czView-depth)*.69f);
+  const Grade63 grade(s,.79f);
   float limit=1.f;
   for(unsigned i=0;i<8;i++) {
     const float x=i&1u?1.f:-1.f, y=i&2u?1.f:-1.f, sign=i&4u?1.f:-1.f;
@@ -3837,10 +4109,16 @@ static void cubePose(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h,bool ins
     } else {
       color=mixInk({.045f,.84f,1.f},{1.f,.04f,.46f},.5f+.5f*quickSine(hue*(tau/256.f)));
     }
+    if(grade.amount || grade.gain!=256) {
+      const uint32_t pure=(uint32_t(255.f*sat(color.r)+.5f)<<16)|
+                          (uint32_t(255.f*sat(color.g)+.5f)<<8)|uint32_t(255.f*sat(color.b)+.5f);
+      const uint32_t c=grade.mapRGB(pure);
+      color=Ink{float((c>>16)&255u)/255.f,float((c>>8)&255u)/255.f,float(c&255u)/255.f};
+    }
     mesh.points[i]={px,py,tz,color};
     limit=highOf(limit,highOf(fabsf(px),fabsf(py)));
   }
-  const float cx=.50f*(w-1),cy=.50f*(h-1);
+  const float cx=.50f*(w-1),cy=.50f*(h-1)-1.2f*s.harmony.lift*unit;
   const float margin=highOf(.6f,(2.50f-1.00f*attack)*unit);
   const float room=highOf(.18f,unit*15.f-margin);
   const float desired=unit*(5.25f+depth*(1.38f+1.66f*inner)+attack*1.52f);
@@ -3855,8 +4133,16 @@ static void projectCube(CubeMesh& mesh,const Env& s,uint8_t id,int w,int h) {
 // a global framebuffer. In a normal scene only the independent pixels
 // are written here. During a crossfade the whole surface is available.
 // Larger matrices or low-memory segments use the regular XY primitives.
+struct Pixel63 {
+  uint8_t r,g,b;
+  inline operator uint32_t() const { return (uint32_t(r)<<16)|(uint32_t(g)<<8)|b; }
+  inline Pixel63& operator=(uint32_t c) {
+    r=uint8_t(c>>16); g=uint8_t(c>>8); b=uint8_t(c);return *this;
+  }
+};
+static_assert(sizeof(Pixel63)==3,"RGB canvas");
 struct Surface {
-  uint32_t* pixels;
+  Pixel63* pixels;
   inline uint32_t read(int x,int y) const {
     return pixels ? pixels[30*y+x] : SEGMENT.getPixelColorXY(x,y);
   }
@@ -3865,7 +4151,7 @@ struct Surface {
     else SEGMENT.setPixelColorXY(x,y,c);
   }
   inline void erase() const {
-    if(pixels) memset(pixels,0,900*sizeof(uint32_t));
+    if(pixels) memset(pixels,0,900*sizeof(Pixel63));
     else SEGMENT.fill(BLACK);
   }
 };
@@ -3884,7 +4170,7 @@ static void cubeLines(const CubeMesh& mesh,const Env& s,float gain,bool inside,S
   const int w=SEG_W,h=SEG_H;
   const float d=mesh.depth,unit=highOf(.75f,mesh.unit);
   const float attack=mesh.attack;
-  const float aura=inside?.21f:.33f+.14f*s.bass+.14f*s.sheen+.13f*attack;
+  const float aura=(inside?.21f:.33f+.14f*s.bass+.14f*s.sheen+.13f*attack)+.22f*s.harmony.glow;
   const float shine=sat(.47f*s.treble+.95f*s.spark+.48f*s.music.air+.23f*s.music.note);
   const float core=(inside?1.00f+.11f*attack:1.10f+.095f*s.weight+.145f*attack)*unit;
   const float coreInv=1.f/(core*core), unitInv=1.f/(unit*unit);
@@ -4180,6 +4466,7 @@ static inline Ink sampleMode(uint8_t id,float x,float y,float r,const Frame &p,c
 // Keep the temporary strip out of the stack frame used by the 3D renderer.
 static void __attribute__((noinline)) drawRibbons(const Env& s,const Frame& p,const Frame& other,
                                                  uint8_t second,const Colour& light,float opacity,Surface surface) {
+  const Grade63 filter(s);
   Ribbons ribbons;
   ribbons.prepare(p,s.pulse);
   const int w=SEG_W,h=SEG_H;
@@ -4202,13 +4489,13 @@ static void __attribute__((noinline)) drawRibbons(const Env& s,const Frame& p,co
         const Ink base=sampleMode(second,px,py,sqrtf(px*px+py*py),other,s);
         c=mixInk(base,c,opacity);
       } else if(opacity<1.f) c=c*opacity;
-      surface.put(i,j,(c.r+c.g+c.b)>0.f?light.pixel(c):0u);
+      surface.put(i,j,(c.r+c.g+c.b)>0.f?filter.mapRGB(light.pixel(c)):0u);
     }
   }
 }
 // Find the dominant colour of the CURRENT frame. For symmetric images
 // repeat each vote by its exact multiplicity, including the neutral case.
-static uint32_t dominantColour(int w,int h,const uint32_t* pixels,unsigned copies) {
+static uint32_t dominantColour(int w,int h,const Pixel63* pixels,unsigned copies) {
   struct Bin { uint32_t weight, r, g, b; };
   Bin bins[12]={};
   const int dx=(w+31)/32,dy=(h+31)/32;
@@ -4241,7 +4528,7 @@ static uint32_t dominantColour(int w,int h,const uint32_t* pixels,unsigned copie
 struct KickColour {
   float mix,red,green,blue,gain;
   bool sharp;
-  void prepare(Env& s,int w,int h,const uint32_t* pixels,unsigned copies) {
+  void prepare(Env& s,int w,int h,const Pixel63* pixels,unsigned copies) {
     if(s.last==s.lastHit) s.kickRGB=dominantColour(w,h,pixels,copies);
     sharp=s.strobePower!=0;
     if(sharp) {
@@ -4291,7 +4578,7 @@ static void kickLight(Env& s) {
 }
 // On the target panel the pulse and symmetry are applied BEFORE the single
 // write to WLED. No repeated XY lookups or readback during the kick.
-static void finishGrid(Env& s,uint32_t* pixels,unsigned copies) {
+static void finishGrid(Env& s,Pixel63* pixels,unsigned copies) {
   const int w=copies==4 ? 15 : 30,h=copies==1?30:15;
   if(s.flash>0.f || s.strobePower) {
     KickColour kick;
@@ -4311,6 +4598,7 @@ static void finishGrid(Env& s,uint32_t* pixels,unsigned copies) {
 // Aurora. Two curtains above a dark, broken reflection. All positions are
 // derived from sound; there is no timed palette, playlist or flash clock.
 static void drawAurora(const Env& s,float opacity) {
+  const Grade63 filter(s);
   const Expression& e=s.music;
   const int w=SEG_W,h=SEG_H;
   const float dx=30.f/w,dy=30.f/h;
@@ -4322,7 +4610,7 @@ static void drawAurora(const Env& s,float opacity) {
   const Ink rippleInk=mixInk({1.f,.085f,.54f},{.025f,.97f,.92f},warm);
   const float dusk=19.73f+.64f*e.swell;
   const float centre=13.0f+5.25f*sinf(t)+3.6f*warm;
-  const float lift=1.94f*e.swell+1.24f*warm;
+  const float lift=1.94f*e.swell+1.24f*warm+3.16f*s.harmony.lift;
   const float glow=SEGMENT.check3 ? e.bloom : 0.f;
   const float gain=opacity*s.visible*(.57f+.43f*house30(s))*(.28f+.40f*e.swell+.075f*warm+.095f*glow);
   const Ink back=mixInk({.22f,.033f,.91f},{.99f,.056f,.55f},warm);
@@ -4345,7 +4633,7 @@ static void drawAurora(const Env& s,float opacity) {
     const float stria=.16f+.28f*filament+.56f*filament*filament;
     const float window=ridge(x-centre,7.92f+2.1f*e.swell);
     const float gleam=sat((window*1.04f+.32f*glow)*(.74f+.54f*warm));
-    const float height=4.62f+3.45f*e.swell+1.90f*filament+.72f*e.voice;
+    const float height=4.62f+3.45f*e.swell+1.90f*filament+.72f*e.voice+2.35f*s.harmony.glow;
     const float width=1.24f+.37f*e.swell;
     const float edge=.55f+.45f*ridge(x-15.f,17.f);
     const Ink curtain=mixInk(mixInk(front,amber,gleam),rippleInk,.72f*sweep);
@@ -4389,10 +4677,12 @@ static void drawAurora(const Env& s,float opacity) {
       }
       uint32_t other=0;
       if(opacity<1.f) other=SEGMENT.getPixelColorXY(ix,iy);
-      unsigned r=unsigned(c.r*(255.f*gain)+.5f)+((other>>16)&255u);
-      unsigned g=unsigned(c.g*(255.f*gain)+.5f)+((other>>8)&255u);
-      unsigned b=unsigned(c.b*(255.f*gain)+.5f)+(other&255u);
-      SEGMENT.setPixelColorXY(ix,iy,((r<255?r:255)<<16)|((g<255?g:255)<<8)|(b<255?b:255));
+      const unsigned r=unsigned(c.r*(255.f*gain)+.5f);
+      const unsigned g=unsigned(c.g*(255.f*gain)+.5f);
+      const unsigned b=unsigned(c.b*(255.f*gain)+.5f);
+      uint32_t own=filter.mapRGB(((r<255?r:255)<<16)|((g<255?g:255)<<8)|(b<255?b:255));
+      if(other)own=addLight63(own,other);
+      SEGMENT.setPixelColorXY(ix,iy,own);
     }
   }
 }
@@ -4400,6 +4690,7 @@ static void drawAurora(const Env& s,float opacity) {
 // and launches a single expanding ellipse across the water. Geometry is
 // in panel units. The attack timestamp holds the same path for its full tail.
 static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
+  const Grade63 filter(s);
   const Expression& e=s.music;
   const int w=SEG_W,h=SEG_H;
   const float dx=30.f/w,dy=30.f/h;
@@ -4470,7 +4761,7 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
     const float ripple=quickSine(.74f*x+song+fold);
     const float fibre=.5f+.5f*quickSine(1.76f*x+1.3f*fold+song);
     const float fine=fibre*fibre;
-    const float crest=11.65f+3.46f*wind+1.72f*fold+.72f*ripple-1.38f*e.note-4.15f*split;
+    const float crest=11.65f+3.46f*wind+1.72f*fold+.72f*ripple-1.38f*e.note-4.15f*split-2.4f*s.harmony.lift;
     const float high=7.44f+3.27f*quickCosine(.29f*x-spin+.48f*wind)+1.08f*ripple-2.78f*split;
     const float height=4.94f+2.22f*e.swell+2.27f*fibre+1.91f*e.voice;
     const float ray=(.16f+.65f*fine)*(.64f+.31f*e.note+.43f*electric);
@@ -4539,10 +4830,12 @@ static void __attribute__((noinline)) drawStorm(const Env& s,float opacity) {
         }
       }
       const uint32_t base=opacity<1.f ? SEGMENT.getPixelColorXY(ix,iy) : 0u;
-      const unsigned r=unsigned(c.r*gain+.5f)+((base>>16)&255u);
-      const unsigned g=unsigned(c.g*gain+.5f)+((base>>8)&255u);
-      const unsigned b=unsigned(c.b*gain+.5f)+(base&255u);
-      SEGMENT.setPixelColorXY(ix,iy,((r<255?r:255)<<16)|((g<255?g:255)<<8)|(b<255?b:255));
+      const unsigned r=unsigned(c.r*(gain)+.5f);
+      const unsigned g=unsigned(c.g*(gain)+.5f);
+      const unsigned b=unsigned(c.b*(gain)+.5f);
+      uint32_t own=filter.mapRGB(((r<255?r:255)<<16)|((g<255?g:255)<<8)|(b<255?b:255));
+      if(base)own=addLight63(own,base);
+      SEGMENT.setPixelColorXY(ix,iy,own);
     }
   }
 }
@@ -4650,6 +4943,7 @@ static inline float mirrorStar(float x,float y,float a) {
   return ridge(highOf(u,v),a)*ridge(lowOf(u,v),.94f);
 }
 static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
+  const Grade63 filter(s);
   const int w=SEG_W,h=SEG_H,side=w<h?w:h;
   const bool grid=w==30 && h==30;
   const float unit=30.f/float(side);
@@ -4676,7 +4970,7 @@ static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
   const float sweepY=(s.warmFront?1.f:-1.f)*(.0092f*s.strokeAge-.39f);
   const float sparkle=SEGMENT.check3 ? roll : 0.f;
   const Ink glints=s.warmFront ? Ink{1.f,.50f,.045f} : Ink{.01f,.96f,.86f};
-  const float keyX=-.43f+.16f*pan,keyY=-.23f-.11f*e.voice;
+  const float keyX=-.43f+.16f*pan,keyY=-.23f-.11f*e.voice-.18f*s.harmony.lift;
   const float fillX=.43f+.129f*drift,fillY=.40f-.13f*e.note;
   // Project the two brightest lights to the image for diffraction spikes.
   const float starX=14.5f+10.50f*keyX-1.43f*(keyY-.269f);
@@ -4766,10 +5060,12 @@ static void __attribute__((noinline)) drawDisco(const Env& s,float opacity) {
         }
       }
       const uint32_t base=opacity<1.f ? SEGMENT.getPixelColorXY(ix,iy) : 0u;
-      const unsigned rr=unsigned(c.r*gain+.5f)+((base>>16)&255u);
-      const unsigned gg=unsigned(c.g*gain+.5f)+((base>>8)&255u);
-      const unsigned bb=unsigned(c.b*gain+.5f)+(base&255u);
-      SEGMENT.setPixelColorXY(ix,iy,((rr<255?rr:255)<<16)|((gg<255?gg:255)<<8)|(bb<255?bb:255));
+      const unsigned r=unsigned(c.r*(gain)+.5f);
+      const unsigned g=unsigned(c.g*(gain)+.5f);
+      const unsigned b=unsigned(c.b*(gain)+.5f);
+      uint32_t own=filter.mapRGB(((r<255?r:255)<<16)|((g<255?g:255)<<8)|(b<255?b:255));
+      if(base)own=addLight63(own,base);
+      SEGMENT.setPixelColorXY(ix,iy,own);
     }
   }
 }
@@ -4802,7 +5098,7 @@ static inline void glow30(Page30& page,int x,int y,Tint30 c,int q) {
   add30(page,x-1,y,c,halo); add30(page,x+1,y,c,halo);
   add30(page,x,y-1,c,halo); add30(page,x,y+1,c,halo);
 }
-static void present30(const Page30& page,unsigned light) {
+static void present30(const Page30& page,unsigned light,const Grade63* grade=nullptr) {
   const int cols=SEG_W, rows=SEG_H;
   // On smaller matrices a single new star must not fall through a gap
   // in nearest-neighbour sampling. Keep the brightest source per cell.
@@ -4818,7 +5114,7 @@ static void present30(const Page30& page,unsigned light) {
           if(weight>bright) { bright=weight; v=z; }
         }
         const unsigned r=(v.r*light+128u)>>8,g=(v.g*light+128u)>>8,b=(v.b*light+128u)>>8;
-        SEGMENT.setPixelColorXY(x,y,(r<<16)|(g<<8)|b);
+        SEGMENT.setPixelColorXY(x,y,grade?grade->mapRGB((r<<16)|(g<<8)|b):((r<<16)|(g<<8)|b));
       }
     }
     return;
@@ -4828,7 +5124,7 @@ static void present30(const Page30& page,unsigned light) {
     for(int x=0;x<cols;x++) {
       const auto &v=page.px[offset+(cols==30?x:((60*x+30)/(2*cols)))];
       uint32_t r=(v.r*light+128u)>>8,g=(v.g*light+128u)>>8,b=(v.b*light+128u)>>8;
-      SEGMENT.setPixelColorXY(x,y,(r<<16)|(g<<8)|b);
+      SEGMENT.setPixelColorXY(x,y,grade?grade->mapRGB((r<<16)|(g<<8)|b):((r<<16)|(g<<8)|b));
     }
   }
 }
@@ -5170,6 +5466,8 @@ static void daub30(Landscape30& a,const Env& s,unsigned v,bool beat,bool melody,
   Tint30 color=ink30(a,x,y,hue);
   if(beat && y>17) color=scale30(color,296);
   if(tick && y<11) color=blend30(color,{125,218,251},24);
+  const uint32_t pigment=Grade63(s,.81f).mapRGB((uint32_t(color.r)<<16)|(uint32_t(color.g)<<8)|color.b);
+  color=Tint30{uint8_t(pigment>>16),uint8_t(pigment>>8),uint8_t(pigment)};
   auto &z=a.canvas.px[pick];
   z=(z.r|z.g|z.b)?blend30(z,color,211):color;
 }
@@ -5639,7 +5937,8 @@ static void life30(Garden30& a,const Env& s,const Bands& b,float dt,bool soundin
     glow30(page,x,y,blend30(petal30(p.tone),{190,255,255},110),int(113+86*e.air));
   }
   guest30(a,s,seconds,twinkle,stroke);
-  present30(page,unsigned(256.f*s.visible+.5f));
+  const Grade63 grade(s,.70f);
+  present30(page,unsigned(256.f*s.visible+.5f),&grade);
 }
 
 // Segments are allocated once by WLED. Do not copy a full canvas to the
@@ -5881,6 +6180,7 @@ static void eclipse30() {
   const bool grid=(w==30 && h==30), orbit=SEGMENT.check1;
   const float scale=30.f/float(w<h?w:h);
   const Colour light{1.f,0.f,0.f,f.glow};
+  const Grade63 filter(s);
   for(int iy=0;iy<h;iy++) {
     const float y=(iy-(h-1)*.5f)*scale;
     for(int ix=0;ix<w;ix++) {
@@ -5902,7 +6202,7 @@ static void eclipse30() {
         }
       }
       if(orbit) c=eclipseOrbit(f,x,y,d,c);
-      SEGMENT.setPixelColorXY(ix,iy,light.pixel(c));
+      SEGMENT.setPixelColorXY(ix,iy,filter.mapRGB(light.pixel(c)));
     }
   }
 }
@@ -6198,6 +6498,7 @@ static void __attribute__((noinline)) lightRig30(const Env& s,const Score60 *mem
                      (SEGMENT.check3?.29f:.095f)*open+.076f*bank+.12f*s.flash);
   // This rig already uses final RGB primaries. Avoid a second colour
   // matrix and share quantisation for every truly mirrored pixel.
+  const Grade63 grade(s,1.10f);
   const auto emitRGB=[level](Ink c) -> uint32_t {
     return (uint32_t(sat(c.r*level)*255.f+.5f)<<16)
           |(uint32_t(sat(c.g*level)*255.f+.5f)<<8)
@@ -6218,7 +6519,7 @@ static void __attribute__((noinline)) lightRig30(const Env& s,const Score60 *mem
   // The roof floats with the phrase. One moving point traces the arch
   // from left to right and back as the vocal bands accumulate energy.
   const float radius=9.7f+1.71f*e.swell+.93f*drift+.88f*e.bloom;
-  const float roofY=18.89f+1.35f*tilt-1.11f*e.note;
+  const float roofY=18.89f+1.35f*tilt-1.11f*e.note-2.71f*s.harmony.lift;
   const float depthY=.62f+.058f*drift;
   const float invRad=.5f/radius;
   const float trace=quickSine(s.voxPhase+.37f*quickSine(e.drift));
@@ -6399,8 +6700,8 @@ static void __attribute__((noinline)) lightRig30(const Env& s,const Score60 *mem
       }
       const bool mid=i==w-1-i;
       const bool dual=!floor && !mid && (bias.r!=0.f || bias.g!=0.f || bias.b!=0.f);
-      uint32_t l=emitRGB(dual?c+bias*(-1.f):c);
-      uint32_t r=dual?emitRGB(c+bias):l;
+      uint32_t l=grade.mapRGB(emitRGB(dual?c+bias*(-1.f):c));
+      uint32_t r=dual?grade.mapRGB(emitRGB(c+bias)):l;
       if(strobe.sharp) { l=strobe.apply(l); r=strobe.apply(r); }
       SEGMENT.setPixelColorXY(i,j,l);
       if(!mid) SEGMENT.setPixelColorXY(w-1-i,j,r);
@@ -6606,7 +6907,7 @@ static void react57(Molecule57& a,const Env& s,const Bands& b,float dt,bool live
   const float expand=.92f+.058f*e.swell+.068f*lift+.055f*a.burst;
   const float grow=smooth((a.store-1.81f)*.42f);
   const float close=a.closeRing;
-  const float dx=1.09f*quickSine(e.drift)*e.swell,dy=.94f*quickCosine(e.drift)*e.swell;
+  const float dx=1.09f*quickSine(e.drift)*e.swell,dy=.94f*quickCosine(e.drift)*e.swell-1.7f*s.harmony.lift;
   const uint8_t dominant=loudest57(a.activity);
   for(int i=0;i<10;++i) {
     Atom57& atom=a.dot[i];
@@ -6725,7 +7026,8 @@ static void atoms57(Molecule57& a,const Env& s,const Bands& b,float dt,bool live
     bead57(p,pt.x,pt.y,r,spectrum57[k],bright);
   }
   const float level=s.visible*(.36f+.64f*smooth(s.energy*2.73f));
-  present30(p,unsigned(level*256.f+.5f));
+  const Grade63 grade(s,.36f);
+  present30(p,unsigned(level*256.f+.5f),&grade);
 }
 
 // 5.7 | C.K Piasek Chladniego. Each WLED band excites one approximate
@@ -6929,13 +7231,14 @@ static void sand57(Plate57& p,const Env& s,const Bands& b,float dt,bool live) {
     p.treble=track(p.treble,0.f,dt,6.f,6.f);
   }
   const Palette57 palette=prepareSand57(p,s);
+  const Grade63 filter(s,.74f);
   const int w=SEG_W,h=SEG_H;
   for(int j=0;j<(h+1)/2;++j) {
     const int y=14-(h==30?j:((60*j+30)/(2*h)));
     const int row=15*limit30(y,0,14);
     for(int i=0;i<(w+1)/2;++i) {
       const int x=14-(w==30?i:((60*i+30)/(2*w)));
-      uint32_t rgb=sandPixel57(p,palette,row+limit30(x,0,14));
+      uint32_t rgb=filter.mapRGB(sandPixel57(p,palette,row+limit30(x,0,14)));
       SEGMENT.setPixelColorXY(i,j,rgb);
       if(i!=w-1-i) SEGMENT.setPixelColorXY(w-1-i,j,rgb);
       if(j!=h-1-j) {
@@ -7009,16 +7312,17 @@ static void room58(Room58& a,const Env& s,const Bands& b,float dt,bool live) {
   const float r0=(front.radius-4.23f)*.164f, r1=(s.pulse[1].radius-4.23f)*.164f;
   const float u0=front.level*(1.f-smooth((r0-1.10f)*1.73f));
   const float u1=s.pulse[1].level*(1.f-smooth((r1-1.10f)*1.73f));
-  const float lift=.22f*quickSine(e.drift*2.f)+.14f*(a.breath-a.tide);
+  const float lift=.22f*quickSine(e.drift*2.f)+.14f*(a.breath-a.tide)-.31f*s.harmony.lift;
   const float tilt=(a.swing-.50f)*.75f+.40f*quickCosine(e.drift);
   const float angle=e.drift*3.f+.39f*quickSine(s.travel);
   const float bend=.22f+.19f*a.tide+.10f*open;
   const float wing=e.stage.leftWing?-1.f:1.f;
   const float ix=2.f/w,iy=2.f/h;
   const float hat=.13f*e.air+.28f*s.spark;
-  const float breadth=.31f+.24f*a.breath+.08f*build;
+  const float breadth=.31f+.24f*a.breath+.08f*build+.21f*s.harmony.glow;
   const float inv=1.f/breadth;
   const Colour light={1.f,0.f,0.f,s.visible};
+  const Grade63 filter(s,1.18f);
   for(int i=0;i<w;++i) {
     const float x=(i+.5f)*ix-1.f;
     const float fold=quickSine(x*3.47f+angle);
@@ -7049,7 +7353,7 @@ static void room58(Room58& a,const Env& s,const Bands& b,float dt,bool live) {
                         quiet*(bed+.10f+(.14f*punch))*(beamPower*satin+(.31f+glint)*line+.24f*under+(.15f+.18f*e.note)*veil+side);
       const Ink color=mixInk(mixInk(back,shore,curve),accent,halo);
       const float gain=(invBeat.dark>0.f || invBeat.gain>0.f) ? invBeat.apply(.66f*d):1.f;
-      SEGMENT.setPixelColorXY(i,j,light.pixel(color*(gain*lowOf(1.34f,local))));
+      SEGMENT.setPixelColorXY(i,j,filter.mapRGB(light.pixel(color*(gain*lowOf(1.34f,local)))));
     }
   }
 }
@@ -7148,6 +7452,35 @@ static void meter60(Meter60& m,const Env& s,const Bands& b,float dt,bool live) {
     for(int i=26;i<30;i++)add30(p,i,29-j,j<vol?Tint30{64,212,87}:Tint30{4,13,9});
   }
   for(int x=19;x<=24;x++)p.px[(30-gate)*30+x]={254,115,8};
+  // WLED 30 x 30 soundcheck. The free 4-column gap in the top row
+  // holds a key estimate, never a guess from a single pitch. The small
+  // dot to the upper right of a letter is a sharp. H denotes B natural.
+  const Harmony63& ear=s.harmony;
+  if(ear.choice) {
+    static const uint8_t letter[7][5]={
+      {7,4,4,4,7},{6,5,5,5,6},{7,4,6,4,7},{7,4,6,4,4},
+      {7,4,5,5,7},{2,5,7,5,5},{5,5,7,5,5}
+    };
+    static const uint8_t root[12]={0,0,1,1,2,3,3,4,4,5,5,6};
+    const int pc=(ear.choice-1)%12;
+    const Tint30 tone=ear.choice>12?Tint30{167,46,255}:Tint30{255,176,12};
+    for(int y=0;y<5;++y)for(int x=0;x<3;++x)
+      if(letter[root[pc]][y] & (4>>x)) add30(p,13+x,y,tone);
+    if(pc && root[pc]==root[pc-1])add30(p,16,0,{215,247,241});
+  }
+  // Pitch height in the spare two columns between GEQ and gate.
+  if(ear.note && ear.missing<=220u) {
+    const int y=limit30(29-(int(ear.note)-48)*15/45,14,29);
+    for(int x=17;x<=18;x++) {
+      add30(p,x,y,{9,236,215});
+      if(y<29)add30(p,x,y+1,{6,98,118});
+    }
+  }
+  if(ear.triad) {
+    const Tint30 tone=ear.triad>12?Tint30{135,26,202}:Tint30{217,122,4};
+    for(int x=14;x<=15;x++)for(int y=7;y<=9;y++)add30(p,x,y,tone);
+  }
+
   present30(p,256);
 }
 
@@ -7282,7 +7615,8 @@ static void nova60(Nova60& a,const Env& s,const Bands& b,float dt,bool live) {
     add30(a.sky,int(x+.5f-z.vx),int(y+.5f-z.vy),color,light/2);
     z.age+=dt;
   }
-  present30(a.sky,unsigned(256.f*sat(s.visible)+.5f));
+  const Grade63 grade(s,.93f);
+  present30(a.sky,unsigned(256.f*sat(s.visible)+.5f),&grade);
 }
 
 static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,int h) {
@@ -7296,11 +7630,12 @@ static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,in
   if(sky>=1.f) { drawAurora(s,1.f); return; }
   const float colorValue=colourControl(startMode);
   const Colour light=lighting(s,colorValue);
+  const Grade63 filter(s);
   // Ordinary frames can go straight to WLED. Only wireframes and
   // flashes benefit from composing in scratch. A mixed sky is added last.
   const bool needsCanvas=(s.flash>0.f || s.strobePower || opacity>0.f) && sky==0.f;
-  uint32_t* pixels=grid && s.hasCanvas && needsCanvas ?
-      reinterpret_cast<uint32_t*>(storage+sizeof(Env)) : nullptr;
+  Pixel63* pixels=grid && s.hasCanvas && needsCanvas ?
+      reinterpret_cast<Pixel63*>(storage+sizeof(Env)) : nullptr;
   Surface surface{pixels};
   if(opacity>=1.f) {
     surface.erase();
@@ -7320,7 +7655,7 @@ static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,in
     if(id==modeHypno) {
       for(int y=0;y<15;y++) for(int x=0;x<15;x++) {
         const int ax=14-x,ay=14-y,idx=gridIndex(x,y);
-        const uint32_t c=light.pixel(hypnosis(gridRadius[idx],gridAngle(ax,ay,idx),front,s));
+        const uint32_t c=filter.mapRGB(light.pixel(hypnosis(gridRadius[idx],gridAngle(ax,ay,idx),front,s)));
         if(pixels) pixels[15*y+x]=c;
         else {
           SEGMENT.setPixelColorXY(x,y,c); SEGMENT.setPixelColorXY(29-x,29-y,c);
@@ -7335,8 +7670,8 @@ static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,in
       // colour, shading and over/under relationship at the crossing.
       for(int y=0;y<15;y++) for(int x=0;x<30;x++) {
         const RimPair v=rimPair(x-14.5f,y-14.5f,front);
-        const uint32_t c=light.pixel(ringInk(v.u,v.v,v.l,v.h,front));
-        const uint32_t d=light.pixel(ringInk(-v.u,-v.v,v.h,v.l,front));
+        const uint32_t c=filter.mapRGB(light.pixel(ringInk(v.u,v.v,v.l,v.h,front)));
+        const uint32_t d=filter.mapRGB(light.pixel(ringInk(-v.u,-v.v,v.h,v.l,front)));
         surface.put(x,y,c); surface.put(29-x,29-y,d);
       }
       if(pixels) finishGrid(s,pixels,1); else kickLight(s);
@@ -7344,7 +7679,7 @@ static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,in
     }
     for(int y=0;y<15;y++) for(int x=0;x<30;x++) {
       const float r=gridRadius[gridIndex(x,y)];
-      const uint32_t c=light.pixel(sampleMode(id,x-14.5f,y-14.5f,r,front,s));
+      const uint32_t c=filter.mapRGB(light.pixel(sampleMode(id,x-14.5f,y-14.5f,r,front,s)));
       if(pixels) pixels[y*30+x]=c;
       else {
         SEGMENT.setPixelColorXY(x,y,c);
@@ -7364,7 +7699,7 @@ static void scene61(Env& s,uint8_t startMode,uint8_t *storage,bool grid,int w,in
         float r=grid?gridRadius[gridIndex(ix,iy)]:sqrtf(x*x+y*y);
         Ink ink=sampleMode(s.active,x,y,r,front,s);
         if(f<1.f) ink=mixInk(sampleMode(s.origin,x,y,r,back,s),ink,f);
-        uint32_t rgb=light.pixel(ink);
+        uint32_t rgb=filter.mapRGB(light.pixel(ink));
         surface.put(ix,iy,rgb);
         if(mirror && (ix!=w-1-ix || iy!=h-1-iy)) surface.put(w-1-ix,h-1-iy,rgb);
       }
@@ -7390,7 +7725,7 @@ static void render(uint8_t startMode) {
   const bool first=SEGENV.call==0, grid=w==30 && h==30;
   // Try the scratch area only on entry. If the segment cannot accommodate
   // it, keep the same music engine and draw to the WLED buffer directly.
-  const bool canvas=first && grid && SEGENV.allocateData(sizeof(Env)+900*sizeof(uint32_t));
+  const bool canvas=first && grid && SEGENV.allocateData(sizeof(Env)+900*sizeof(Pixel63));
   if(!canvas && !SEGENV.allocateData(sizeof(Env))) FX_FALLBACK_STATIC;
   uint8_t* storage=SEGENV.data;
   if(!storage) FX_FALLBACK_STATIC;
